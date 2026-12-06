@@ -1,0 +1,205 @@
+// Package control 实现单活控制面的事务调度与期望状态接口。
+package control
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const heartbeatTTL = 45 * time.Second
+
+// Node 是管理员配置的可调度主机；容量应扣除系统与非受管容器开销。
+type Node struct {
+	ID           string    `json:"id"`
+	EngineID     string    `json:"engineId,omitempty"`
+	Name         string    `json:"name"`
+	PublicHost   string    `json:"publicHost"`
+	CPUMillis    int64     `json:"cpuMillis"`
+	MemoryMiB    int64     `json:"memoryMiB"`
+	MaxWorkloads int       `json:"maxWorkloads"`
+	PortStart    int       `json:"portStart"`
+	PortEnd      int       `json:"portEnd"`
+	Enabled      bool      `json:"enabled"`
+	Ready        bool      `json:"ready"`
+	LastSeen     time.Time `json:"lastSeen"`
+	UsedCPU      int64     `json:"usedCpuMillis"`
+	UsedMemory   int64     `json:"usedMemoryMiB"`
+	UsedSlots    int       `json:"usedSlots"`
+}
+
+// Member 定义集群内的优先级与同优先级的正权重。
+type Member struct {
+	NodeID   string `json:"nodeId"`
+	Priority int    `json:"priority"`
+	Weight   int    `json:"weight"`
+}
+
+// Cluster 是逻辑调度池，同一节点可以属于多个池。
+type Cluster struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Members []Member `json:"members"`
+}
+
+// Port 分别描述容器端口和控制面分配的主机端口。
+type Port struct {
+	ContainerPort int    `json:"containerPort"`
+	Protocol      string `json:"protocol"`
+	HostPort      int    `json:"hostPort"`
+}
+
+// Spec 是受信任服务调用方的创建快照，禁止任意宿主挂载与特权配置。
+type Spec struct {
+	Name      string            `json:"name"`
+	NodeID    string            `json:"nodeId,omitempty"`
+	ClusterID string            `json:"clusterId,omitempty"`
+	Image     string            `json:"image"`
+	Command   []string          `json:"command,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	CPUMillis int64             `json:"cpuMillis"`
+	MemoryMiB int64             `json:"memoryMiB"`
+	DataPath  string            `json:"dataPath"`
+	Ports     []Port            `json:"ports,omitempty"`
+}
+
+// Workload 区分受理意图和节点观察，删除确认前仍占用资源。
+type Workload struct {
+	ID               string    `json:"id"`
+	Spec             Spec      `json:"spec"`
+	NodeID           string    `json:"nodeId"`
+	PublicHost       string    `json:"publicHost"`
+	DesiredState     string    `json:"desiredState"`
+	ObservedState    string    `json:"observedState"`
+	Revision         uint64    `json:"revision"`
+	ObservedRevision uint64    `json:"observedRevision"`
+	Error            string    `json:"error,omitempty"`
+	CreatedAt        time.Time `json:"createdAt"`
+	ObservedAt       time.Time `json:"observedAt"`
+}
+
+// Report 是节点对指定工作负载修订的执行回执。
+type Report struct {
+	Revision uint64 `json:"revision"`
+	State    string `json:"state"`
+	Error    string `json:"error,omitempty"`
+}
+
+type apiError struct {
+	Status  int
+	Message string
+}
+
+func (e *apiError) Error() string   { return e.Message }
+func invalid(message string) error  { return &apiError{400, message} }
+func conflict(message string) error { return &apiError{409, message} }
+
+var errNotFound = &apiError{404, "resource not found"}
+
+func randomID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+func digest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var imageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,511}$`)
+var dataPath = regexp.MustCompile(`^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$`)
+
+func validateNode(n Node) error {
+	if strings.TrimSpace(n.Name) == "" || len(n.Name) > 100 {
+		return invalid("name must contain 1..100 characters")
+	}
+	if n.PublicHost == "" || len(n.PublicHost) > 253 || strings.ContainsAny(n.PublicHost, "/ :?#@\\\r\n") {
+		if net.ParseIP(n.PublicHost) == nil {
+			return invalid("publicHost must be a host name or IP without a scheme or port")
+		}
+	}
+	if n.CPUMillis < 100 || n.CPUMillis > 1_024_000 || n.MemoryMiB < 64 || n.MemoryMiB > 16_777_216 || n.MaxWorkloads < 1 || n.MaxWorkloads > 1000 {
+		return invalid("invalid node capacity")
+	}
+	if n.PortStart < 1024 || n.PortEnd > 65535 || n.PortStart > n.PortEnd {
+		return invalid("invalid port range (1024..65535)")
+	}
+	return nil
+}
+
+func validateSpec(s *Spec) error {
+	if strings.TrimSpace(s.Name) == "" || len(s.Name) > 100 {
+		return invalid("name must contain 1..100 characters")
+	}
+	if (s.NodeID == "") == (s.ClusterID == "") {
+		return invalid("provide exactly one of nodeId or clusterId")
+	}
+	if !imageName.MatchString(s.Image) {
+		return invalid("invalid image reference")
+	}
+	if s.CPUMillis < 100 || s.CPUMillis > 1_024_000 || s.MemoryMiB < 64 || s.MemoryMiB > 16_777_216 {
+		return invalid("invalid workload resources")
+	}
+	if !dataPath.MatchString(s.DataPath) {
+		return invalid("dataPath must be a dedicated absolute container directory")
+	}
+	for _, reserved := range []string{"/proc", "/sys", "/dev", "/etc"} {
+		if s.DataPath == reserved || strings.HasPrefix(s.DataPath, reserved+"/") {
+			return invalid("dataPath overlaps a system directory")
+		}
+	}
+	if len(s.Ports) > 16 || len(s.Env) > 100 || len(s.Command) > 100 {
+		return invalid("too many ports, environment variables or arguments")
+	}
+	for key, value := range s.Env {
+		if !envKey.MatchString(key) || len(value) > 8192 || strings.ContainsRune(value, 0) {
+			return invalid("invalid environment variable")
+		}
+	}
+	for _, arg := range s.Command {
+		if len(arg) > 8192 || strings.ContainsRune(arg, 0) {
+			return invalid("invalid command argument")
+		}
+	}
+	seen := map[string]bool{}
+	for i := range s.Ports {
+		p := &s.Ports[i]
+		if p.Protocol == "" {
+			p.Protocol = "tcp"
+		}
+		if p.ContainerPort < 1 || p.ContainerPort > 65535 || (p.Protocol != "tcp" && p.Protocol != "udp") || p.HostPort != 0 {
+			return invalid("ports require containerPort, tcp/udp and no hostPort")
+		}
+		key := fmt.Sprintf("%d/%s", p.ContainerPort, p.Protocol)
+		if seen[key] {
+			return invalid("duplicate container port")
+		}
+		seen[key] = true
+	}
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	if len(encoded) > 1<<20 {
+		return invalid("encoded specification exceeds 1 MiB")
+	}
+	return nil
+}
+
+func statusOf(err error) int {
+	var e *apiError
+	if errors.As(err, &e) {
+		return e.Status
+	}
+	return 500
+}

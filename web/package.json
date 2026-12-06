@@ -1,0 +1,20 @@
+{
+  "name": "dockermanager-panel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "vue-tsc --noEmit && vite build"
+  },
+  "dependencies": { "vue": "3.5.43" },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.0.9",
+    "typescript": "6.0.3",
+    "vite": "8.3.1",
+    "vue-tsc": "3.3.11"
+  },
+  "engines": { "node": ">=22.22.1" },
+  "packageManager": "pnpm@10.20.0"
+}

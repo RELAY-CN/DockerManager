@@ -1,0 +1,483 @@
+package control
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"math/big"
+	"sort"
+	"strings"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// Service 在存储事务内保持调度、资源与幂等记录一致，可并发调用。
+type Service struct {
+	store *Store
+	now   func() time.Time
+}
+
+// NewService 创建服务；存储由调用方持有并在退出时关闭。
+func NewService(store *Store) *Service { return &Service{store: store, now: time.Now} }
+
+// CreateNode 创建节点库存并返回只展示一次的注册凭证。
+func (s *Service) CreateNode(n Node) (Node, string, error) {
+	if err := validateNode(n); err != nil {
+		return Node{}, "", err
+	}
+	n.ID = randomID()
+	n.EngineID = ""
+	n.Ready = false
+	n.LastSeen = time.Time{}
+	n.UsedCPU = 0
+	n.UsedMemory = 0
+	n.UsedSlots = 0
+	token := randomID() + randomID()
+	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		if e := put(tx, "nodes", n.ID, n); e != nil {
+			return e
+		}
+		return put(tx, "credentials", digest(token), n.ID)
+	})
+	return n, token, err
+}
+
+// Register 绑定稳定 Engine ID，拒绝同一 Docker 主机重复登记为多个容量池。
+func (s *Service) Register(id, engineID string, ready bool) (Node, error) {
+	if engineID == "" || len(engineID) > 200 {
+		return Node{}, invalid("engineId is required")
+	}
+	var n Node
+	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		var e error
+		n, e = get[Node](tx, "nodes", id)
+		if e != nil {
+			return e
+		}
+		if !n.Enabled {
+			return &apiError{403, "node disabled"}
+		}
+		if n.EngineID != "" && n.EngineID != engineID {
+			return conflict("node is already bound to another Docker Engine")
+		}
+		nodes, e := all[Node](tx, "nodes")
+		if e != nil {
+			return e
+		}
+		for _, other := range nodes {
+			if other.ID != id && other.EngineID == engineID {
+				return conflict("Docker Engine already belongs to another node")
+			}
+		}
+		n.EngineID = engineID
+		n.Ready = ready
+		n.LastSeen = s.now().UTC()
+		return put(tx, "nodes", id, n)
+	})
+	return n, err
+}
+
+// AuthNode 根据独立节点凭证解析身份，禁用节点的凭证立即失效。
+func (s *Service) AuthNode(token string) (string, error) {
+	var id string
+	err := s.store.db.View(func(tx *bolt.Tx) error {
+		value, e := get[string](tx, "credentials", digest(token))
+		if e != nil {
+			return &apiError{401, "invalid node credential"}
+		}
+		n, e := get[Node](tx, "nodes", value)
+		if e != nil || !n.Enabled {
+			return &apiError{401, "node is disabled or unknown"}
+		}
+		id = n.ID
+		return nil
+	})
+	return id, err
+}
+
+// Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
+func (s *Service) Heartbeat(id string, ready bool) (Node, error) {
+	var n Node
+	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		var e error
+		n, e = get[Node](tx, "nodes", id)
+		if e != nil {
+			return e
+		}
+		if !n.Enabled {
+			return &apiError{403, "node disabled"}
+		}
+		if n.EngineID == "" {
+			return conflict("node must register before sending heartbeats")
+		}
+		n.LastSeen = s.now().UTC()
+		n.Ready = ready
+		return put(tx, "nodes", id, n)
+	})
+	return n, err
+}
+
+// EnableNode 设置管理开关；禁用不删除已有容器，重新启用需新的心跳。
+func (s *Service) EnableNode(id string, enabled bool) (Node, error) {
+	var n Node
+	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		var e error
+		n, e = get[Node](tx, "nodes", id)
+		if e != nil {
+			return e
+		}
+		n.Enabled = enabled
+		n.Ready = false
+		return put(tx, "nodes", id, n)
+	})
+	return n, err
+}
+
+// Nodes 返回含当前预留量与有效在线状态的节点列表。
+func (s *Service) Nodes() ([]Node, error) {
+	var nodes []Node
+	err := s.store.db.View(func(tx *bolt.Tx) error {
+		var e error
+		nodes, e = all[Node](tx, "nodes")
+		if e != nil {
+			return e
+		}
+		ws, e := all[Workload](tx, "workloads")
+		if e != nil {
+			return e
+		}
+		for i := range nodes {
+			n := &nodes[i]
+			n.Ready = n.Enabled && n.Ready && s.now().Sub(n.LastSeen) <= heartbeatTTL
+			for _, w := range ws {
+				if w.NodeID == n.ID && w.ObservedState != "deleted" {
+					n.UsedCPU += w.Spec.CPUMillis
+					n.UsedMemory += w.Spec.MemoryMiB
+					n.UsedSlots++
+				}
+			}
+		}
+		return nil
+	})
+	return nodes, err
+}
+
+// CreateCluster 验证成员引用、正权重与唯一性后创建调度池。
+func (s *Service) CreateCluster(c Cluster) (Cluster, error) {
+	if strings.TrimSpace(c.Name) == "" || len(c.Name) > 100 || len(c.Members) == 0 || len(c.Members) > 100 {
+		return Cluster{}, invalid("cluster requires a name and 1..100 members")
+	}
+	c.ID = randomID()
+	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		seen := map[string]bool{}
+		for _, m := range c.Members {
+			if seen[m.NodeID] || m.Weight < 1 || m.Weight > 10000 || m.Priority < -1000 || m.Priority > 1000 {
+				return invalid("invalid or duplicate cluster member")
+			}
+			if _, e := get[Node](tx, "nodes", m.NodeID); e != nil {
+				return e
+			}
+			seen[m.NodeID] = true
+		}
+		return put(tx, "clusters", c.ID, c)
+	})
+	return c, err
+}
+
+// Clusters 返回逻辑调度池。
+func (s *Service) Clusters() ([]Cluster, error) {
+	var out []Cluster
+	err := s.store.db.View(func(tx *bolt.Tx) error { var e error; out, e = all[Cluster](tx, "clusters"); return e })
+	return out, err
+}
+
+type requestRecord struct {
+	Hash       string `json:"hash"`
+	WorkloadID string `json:"workloadId"`
+}
+
+func requestHash(v any) string { b, _ := json.Marshal(v); return digest(string(b)) }
+func requestKey(route, key string) (string, error) {
+	if len(key) < 1 || len(key) > 200 || strings.TrimSpace(key) != key {
+		return "", invalid("Idempotency-Key must contain 1..200 characters")
+	}
+	return digest(route + "\x00" + key), nil
+}
+
+func replay(tx *bolt.Tx, key, hash string) (Workload, bool, error) {
+	if tx.Bucket([]byte("requests")).Get([]byte(key)) == nil {
+		return Workload{}, false, nil
+	}
+	r, e := get[requestRecord](tx, "requests", key)
+	if e != nil {
+		return Workload{}, true, e
+	}
+	if r.Hash != hash {
+		return Workload{}, true, conflict("idempotency key was used with a different request")
+	}
+	w, e := get[Workload](tx, "workloads", r.WorkloadID)
+	return w, true, e
+}
+
+// CreateWorkload 原子执行幂等校验、选点、端口与资源预留。
+func (s *Service) CreateWorkload(key string, spec Spec) (Workload, error) {
+	// 端口赋值必须留在请求副本内，调用方可能并发重放同一规格。
+	spec.Ports = append([]Port(nil), spec.Ports...)
+	if err := validateSpec(&spec); err != nil {
+		return Workload{}, err
+	}
+	k, err := requestKey("create", key)
+	if err != nil {
+		return Workload{}, err
+	}
+	hash := requestHash(spec)
+	var w Workload
+	err = s.store.db.Update(func(tx *bolt.Tx) error {
+		old, ok, e := replay(tx, k, hash)
+		if ok || e != nil {
+			w = old
+			return e
+		}
+		n, ports, e := s.schedule(tx, spec)
+		if e != nil {
+			return e
+		}
+		spec.Ports = ports
+		w = Workload{ID: randomID(), Spec: spec, NodeID: n.ID, PublicHost: n.PublicHost, DesiredState: "running", ObservedState: "pending", Revision: 1, CreatedAt: s.now().UTC()}
+		if e = put(tx, "workloads", w.ID, w); e != nil {
+			return e
+		}
+		return put(tx, "requests", k, requestRecord{Hash: hash, WorkloadID: w.ID})
+	})
+	return w, err
+}
+
+type candidate struct {
+	node     Node
+	weight   int64
+	priority int
+	ports    []Port
+}
+
+func weighted(items []candidate, draw int64) candidate {
+	for _, c := range items {
+		if draw < c.weight {
+			return c
+		}
+		draw -= c.weight
+	}
+	panic("invalid scheduling draw")
+}
+
+func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
+	members := []Member{{NodeID: spec.NodeID, Weight: 1}}
+	if spec.ClusterID != "" {
+		c, e := get[Cluster](tx, "clusters", spec.ClusterID)
+		if e != nil {
+			return Node{}, nil, e
+		}
+		members = c.Members
+	}
+	workloads, err := all[Workload](tx, "workloads")
+	if err != nil {
+		return Node{}, nil, err
+	}
+	options := []candidate{}
+	priority := -1001
+	var total int64
+	for _, m := range members {
+		n, e := get[Node](tx, "nodes", m.NodeID)
+		if e != nil {
+			return Node{}, nil, e
+		}
+		if !n.Enabled || !n.Ready || s.now().Sub(n.LastSeen) > heartbeatTTL || m.Priority < priority {
+			continue
+		}
+		cpu, memory, slots := n.CPUMillis, n.MemoryMiB, n.MaxWorkloads
+		used := map[int]bool{}
+		for _, w := range workloads {
+			if w.NodeID != n.ID || w.ObservedState == "deleted" {
+				continue
+			}
+			cpu -= w.Spec.CPUMillis
+			memory -= w.Spec.MemoryMiB
+			slots--
+			for _, p := range w.Spec.Ports {
+				used[p.HostPort] = true
+			}
+		}
+		if cpu < spec.CPUMillis || memory < spec.MemoryMiB || slots < 1 {
+			continue
+		}
+		ports := append([]Port(nil), spec.Ports...)
+		next := n.PortStart
+		fits := true
+		for i := range ports {
+			for next <= n.PortEnd && used[next] {
+				next++
+			}
+			if next > n.PortEnd {
+				fits = false
+				break
+			}
+			ports[i].HostPort = next
+			next++
+		}
+		if !fits {
+			continue
+		}
+		if m.Priority > priority {
+			priority = m.Priority
+			options = nil
+			total = 0
+		}
+		options = append(options, candidate{node: n, weight: int64(m.Weight), priority: m.Priority, ports: ports})
+		total += int64(m.Weight)
+	}
+	if len(options) == 0 {
+		return Node{}, nil, conflict("no ready node has sufficient CPU, memory, slots and ports")
+	}
+	draw, err := rand.Int(rand.Reader, big.NewInt(total))
+	if err != nil {
+		return Node{}, nil, err
+	}
+	selected := weighted(options, draw.Int64())
+	return selected.node, selected.ports, nil
+}
+
+// Workloads 返回全部工作负载，或节点自身仍需收敛的工作负载。
+func (s *Service) Workloads(nodeID string) ([]Workload, error) {
+	out := []Workload{}
+	err := s.store.db.View(func(tx *bolt.Tx) error {
+		values, e := all[Workload](tx, "workloads")
+		if e != nil {
+			return e
+		}
+		for _, w := range values {
+			if nodeID == "" || (w.NodeID == nodeID && w.ObservedState != "deleted") {
+				out = append(out, w)
+			}
+		}
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out, err
+}
+
+// Workload 根据稳定标识读取工作负载，404 与存储故障保持区别。
+func (s *Service) Workload(id string) (Workload, error) {
+	var w Workload
+	err := s.store.db.View(func(tx *bolt.Tx) error { var e error; w, e = get[Workload](tx, "workloads", id); return e })
+	return w, err
+}
+
+// SetState 幂等设置期望状态；删除可抢占失败或未确认的操作以便人工回收。
+func (s *Service) SetState(key, id, state string) (Workload, error) {
+	if state != "running" && state != "stopped" && state != "deleted" {
+		return Workload{}, invalid("state must be running, stopped or deleted")
+	}
+	k, err := requestKey("state/"+id, key)
+	if err != nil {
+		return Workload{}, err
+	}
+	hash := digest(state)
+	var w Workload
+	err = s.store.db.Update(func(tx *bolt.Tx) error {
+		old, ok, e := replay(tx, k, hash)
+		if ok || e != nil {
+			w = old
+			return e
+		}
+		w, e = get[Workload](tx, "workloads", id)
+		if e != nil {
+			return e
+		}
+		if w.DesiredState == "deleted" && state != "deleted" {
+			return conflict("deleted workloads cannot be revived")
+		}
+		if w.DesiredState != state {
+			if state != "deleted" && (w.ObservedRevision != w.Revision || w.ObservedState == "error") {
+				return conflict("wait for the current operation to finish")
+			}
+			w.DesiredState = state
+			w.Revision++
+			w.Error = ""
+			if e = put(tx, "workloads", id, w); e != nil {
+				return e
+			}
+		}
+		return put(tx, "requests", k, requestRecord{Hash: hash, WorkloadID: id})
+	})
+	return w, err
+}
+
+// Report 拒绝跨节点和旧修订回执，只有确认删除才释放预留。
+func (s *Service) Report(nodeID, id string, r Report) (Workload, error) {
+	if len(r.Error) > 2000 || (r.State != "running" && r.State != "stopped" && r.State != "deleted" && r.State != "error") || (r.State == "error" && r.Error == "") {
+		return Workload{}, invalid("invalid observation")
+	}
+	var w Workload
+	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		n, e := get[Node](tx, "nodes", nodeID)
+		if e != nil || !n.Enabled {
+			return &apiError{403, "node disabled or unknown"}
+		}
+		w, e = get[Workload](tx, "workloads", id)
+		if e != nil {
+			return e
+		}
+		if w.NodeID != nodeID {
+			return errNotFound
+		}
+		if w.Revision != r.Revision || (r.State != "error" && r.State != w.DesiredState) || (w.ObservedState == "deleted" && r.State != "deleted") {
+			return conflict("observation does not match current desired revision")
+		}
+		w.ObservedState = r.State
+		w.ObservedRevision = r.Revision
+		w.ObservedAt = s.now().UTC()
+		w.Error = r.Error
+		return put(tx, "workloads", id, w)
+	})
+	return w, err
+}
+
+// WorkloadPage 每页最多两个完整规格，保证最坏 JSON 转义后仍低于 16 MiB。
+type WorkloadPage struct {
+	Items []Workload `json:"items"`
+	Next  string     `json:"next,omitempty"`
+}
+
+// AgentPage 在同一读事务内检查节点开关并按稳定 ID 游标读取。
+func (s *Service) AgentPage(nodeID, after string) (WorkloadPage, error) {
+	page := WorkloadPage{Items: []Workload{}}
+	err := s.store.db.View(func(tx *bolt.Tx) error {
+		n, e := get[Node](tx, "nodes", nodeID)
+		if e != nil || !n.Enabled {
+			return &apiError{403, "node disabled or unknown"}
+		}
+		cursor := tx.Bucket([]byte("workloads")).Cursor()
+		key, value := cursor.First()
+		if after != "" {
+			key, value = cursor.Seek([]byte(after))
+			if string(key) == after {
+				key, value = cursor.Next()
+			}
+		}
+		for ; key != nil; key, value = cursor.Next() {
+			var w Workload
+			if e = json.Unmarshal(value, &w); e != nil {
+				return e
+			}
+			if w.NodeID != nodeID || w.ObservedState == "deleted" {
+				continue
+			}
+			if len(page.Items) == 2 {
+				page.Next = page.Items[1].ID
+				break
+			}
+			page.Items = append(page.Items, w)
+		}
+		return nil
+	})
+	return page, err
+}

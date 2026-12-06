@@ -1,0 +1,26 @@
+[Unit]
+Description=RELAY-CN dockermanager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dockermanager
+Group=dockermanager
+StateDirectory=dockermanager
+StateDirectoryMode=0700
+EnvironmentFile=/etc/dockermanager/config.env
+WorkingDirectory=/opt/dockermanager/current
+ExecStart=/opt/dockermanager/current/dockermanager
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dockermanager
+
+[Install]
+WantedBy=multi-user.target

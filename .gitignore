@@ -1,3 +1,15 @@
+/data/
+*.exe
+*.test
+*.db
+.env
+.env.local
+web/node_modules/
+web/dist/
+/test-results/
+docs/tasks/
+__pycache__/
+dist/
 HELP.md
 .gradle
 build/
