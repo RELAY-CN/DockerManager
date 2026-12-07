@@ -132,19 +132,34 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		}
 		return s.SetState(digest(r.Header.Get("X-Request-Scope")+":"+r.Header.Get("Idempotency-Key")), r.PathValue("id"), body.State)
 	})
+	a.route(mux, "POST /api/v1/workloads/cancel-creation", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body struct{}
+		if e := decode(w, r, &body); e != nil {
+			return nil, e
+		}
+		return s.CancelCreation(digest(r.Header.Get("X-Request-Scope") + ":" + r.Header.Get("Idempotency-Key")))
+	})
+	a.route(mux, "POST /api/v1/workloads/{id}/resources", "service", 202, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body Resources
+		if e := decode(w, r, &body); e != nil {
+			return nil, e
+		}
+		return s.SetResources(digest(r.Header.Get("X-Request-Scope")+":"+r.Header.Get("Idempotency-Key")), r.PathValue("id"), body)
+	})
 	for _, path := range []string{"POST /api/v1/agent/register", "POST /api/v1/agent/heartbeat"} {
 		a.route(mux, path, "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 			var body struct {
-				Ready    bool   `json:"ready"`
-				EngineID string `json:"engineId,omitempty"`
+				Ready           bool   `json:"ready"`
+				EngineID        string `json:"engineId,omitempty"`
+				ResourceReports bool   `json:"resourceReports"`
 			}
 			if e := decode(w, r, &body); e != nil {
 				return nil, e
 			}
 			if r.URL.Path == "/api/v1/agent/register" {
-				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready)
+				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready, body.ResourceReports)
 			}
-			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready)
+			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready, body.ResourceReports)
 		})
 	}
 	a.route(mux, "GET /api/v1/agent/workloads", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -156,6 +171,16 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 			return nil, e
 		}
 		return s.Report(r.Header.Get("X-Authenticated-Node"), r.PathValue("id"), report)
+	})
+	a.route(mux, "GET /api/v1/agent/workloads/{id}", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		workload, err := s.Workload(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		if workload.NodeID != r.Header.Get("X-Authenticated-Node") {
+			return nil, errNotFound
+		}
+		return workload, nil
 	})
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { a.respond(w, 404, nil, errNotFound) })
 	if c.WebDir != "" {

@@ -16,7 +16,7 @@
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`lastSeen` |
+| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`resourceReports`、`lastSeen` |
 | `POST /nodes` | 管理员创建，返回 `{"node":{...},"token":"..."}`，token 仅本次可见 |
 | `PATCH /nodes/{id}` | 管理员提交 `{"enabled":true}` 或 `false` |
 | `GET /clusters` | 集群数组 |
@@ -36,7 +36,7 @@
 {"name":"games-cn","members":[{"nodeId":"<节点ID>","priority":10,"weight":2},{"nodeId":"<另一节点ID>","priority":10,"weight":1}]}
 ```
 
-调度先选有容量的最高优先级，同级按正权重随机分配；节点跨集群共享物理资源额度。节点禁用、未注册、Docker 未就绪或心跳超过 45 秒不接受新调度。
+调度先选有容量的最高优先级，同级按正权重随机分配；节点跨集群共享物理资源额度。节点禁用、未注册、Docker 未就绪、不支持资源回执或心跳超过 45 秒不接受新调度。
 
 ## 工作负载与幂等
 
@@ -56,8 +56,12 @@
 | `GET /workloads` | 返回全部工作负载 |
 | `GET /workloads/{id}` | 查询指定工作负载 |
 | `POST /workloads/{id}/state` | 提交 `{"state":"running"}`、`stopped` 或 `deleted`，202 返回当前记录 |
+| `POST /workloads/{id}/resources` | 幂等提交 `{"cpuMillis":2000,"memoryMiB":2048}`，仅允许增加；202 表示预留成功 |
+| `POST /workloads/cancel-creation` | 使用原创建幂等键和 `{}`，返回 `{"workloadId":"...","deleted":false}`；未发行时写取消 tombstone |
 
-响应包含 `id`、`spec`、`nodeId`、`publicHost`、`desiredState`、`observedState`、`revision`、`observedRevision` 和执行错误。只有观察状态与期望状态相符、修订号相等才表示节点已执行。未确认删除前继续占用容量，删除保留数据卷。执行未结束时不同启停请求返回 409，删除可抢占旧意图。
+上述写接口均要求 `Idempotency-Key`。响应包含 `id`、原始 `spec`、可选升级 `resources`、`nodeId`、`publicHost`、`desiredState`、`observedState`、`revision`、`observedRevision` 和执行错误。观察状态与期望状态相符、修订号相等才表示节点已执行。未确认删除前继续占用容量，删除保留数据卷。停止和删除可抢占旧意图，启动等待上一修订确认。取消返回 `deleted=true` 后业务端才可退款，原创建键永久不可再次发行。
+
+资源接口的 HTTP 422 是已持久化的明确拒绝（节点不可升级或容量不足）；相同键和目标永远重放该拒绝，可据此退款。409、连接中断或 5xx 没有这种保证，必须重试原请求。已经受理的资源操作即使后来容量不足，也只返回原工作负载。
 
 ## Agent 协议
 
@@ -65,10 +69,13 @@ Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `POST /agent/register` | `{"engineId":"<Docker Engine ID>","ready":true}`，返回节点 |
-| `POST /agent/heartbeat` | `{"ready":true}`，返回节点 |
+| `POST /agent/register` | `{"engineId":"<Docker Engine ID>","ready":true,"resourceReports":true}`，返回节点 |
+| `POST /agent/heartbeat` | `{"ready":true,"resourceReports":true}`，返回节点 |
 | `GET /agent/workloads?after=<游标>` | 返回 `{"items":[...],"next":"..."}`；next 为空时结束 |
-| `POST /agent/workloads/{id}/report` | `{"revision":1,"state":"running","error":""}`，返回更新后的工作负载 |
+| `GET /agent/workloads/{id}` | 读取本节点单个实例的最新意图，用于执行前复核 |
+| `POST /agent/workloads/{id}/report` | `{"revision":1,"state":"running","resources":{"cpuMillis":1000,"memoryMiB":128},"error":""}` |
+
+分页最多 100 项或约 8 MiB 已编码数据，单个较大规格仍单独返回；Agent 响应解码上限 16 MiB。升级后的非错误、非删除回报必须携带与目标一致的实际 resources，不能仅回传期望值。
 
 Engine 与节点身份绑定；换 Engine 不得复用节点身份重建本地数据。回报状态为 `running`、`stopped`、`deleted` 或 `error`，过期修订或不符合期望的回报被拒绝。不能报告其他节点的工作负载。网络故障、500 或身份错误不能等同于容器已删除。
 
@@ -77,6 +84,7 @@ Engine 与节点身份绑定；换 Engine 不得复用节点身份重建本地�
 - 400：参数、JSON 或幂等键不合法；415：不是 `application/json`。
 - 401/403：凭证、会话或浏览器来源不合法。
 - 404：资源不存在；409：容量不足、身份/状态/幂等冲突。
+- 422：资源升级已持久拒绝，同键迟到请求不会执行。
 - 429：登录频率过高；500/503：控制面或存储错误。
 
 根 `/` 提供构建后的管理员面板。控制面为单活，部署与数据备份约束见 [架构](architecture.md) 和 [README](../README.md)。

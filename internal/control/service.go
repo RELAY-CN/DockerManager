@@ -28,6 +28,7 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 	n.ID = randomID()
 	n.EngineID = ""
 	n.Ready = false
+	n.ResourceReports = false
 	n.LastSeen = time.Time{}
 	n.UsedCPU = 0
 	n.UsedMemory = 0
@@ -43,7 +44,7 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 }
 
 // Register 绑定稳定 Engine ID，拒绝同一 Docker 主机重复登记为多个容量池。
-func (s *Service) Register(id, engineID string, ready bool) (Node, error) {
+func (s *Service) Register(id, engineID string, ready, resourceReports bool) (Node, error) {
 	if engineID == "" || len(engineID) > 200 {
 		return Node{}, invalid("engineId is required")
 	}
@@ -71,6 +72,7 @@ func (s *Service) Register(id, engineID string, ready bool) (Node, error) {
 		}
 		n.EngineID = engineID
 		n.Ready = ready
+		n.ResourceReports = resourceReports
 		n.LastSeen = s.now().UTC()
 		return put(tx, "nodes", id, n)
 	})
@@ -96,7 +98,7 @@ func (s *Service) AuthNode(token string) (string, error) {
 }
 
 // Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
-func (s *Service) Heartbeat(id string, ready bool) (Node, error) {
+func (s *Service) Heartbeat(id string, ready, resourceReports bool) (Node, error) {
 	var n Node
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
 		var e error
@@ -112,6 +114,7 @@ func (s *Service) Heartbeat(id string, ready bool) (Node, error) {
 		}
 		n.LastSeen = s.now().UTC()
 		n.Ready = ready
+		n.ResourceReports = resourceReports
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
@@ -146,16 +149,22 @@ func (s *Service) Nodes() ([]Node, error) {
 		if e != nil {
 			return e
 		}
+		usage := map[string]Node{}
+		for _, w := range ws {
+			if w.ObservedState == "deleted" {
+				continue
+			}
+			u := usage[w.NodeID]
+			u.UsedCPU += w.resources().CPUMillis
+			u.UsedMemory += w.resources().MemoryMiB
+			u.UsedSlots++
+			usage[w.NodeID] = u
+		}
 		for i := range nodes {
 			n := &nodes[i]
 			n.Ready = n.Enabled && n.Ready && s.now().Sub(n.LastSeen) <= heartbeatTTL
-			for _, w := range ws {
-				if w.NodeID == n.ID && w.ObservedState != "deleted" {
-					n.UsedCPU += w.Spec.CPUMillis
-					n.UsedMemory += w.Spec.MemoryMiB
-					n.UsedSlots++
-				}
-			}
+			u := usage[n.ID]
+			n.UsedCPU, n.UsedMemory, n.UsedSlots = u.UsedCPU, u.UsedMemory, u.UsedSlots
 		}
 		return nil
 	})
@@ -194,6 +203,8 @@ func (s *Service) Clusters() ([]Cluster, error) {
 type requestRecord struct {
 	Hash       string `json:"hash"`
 	WorkloadID string `json:"workloadId"`
+	Cancelled  bool   `json:"cancelled,omitempty"`
+	Rejected   string `json:"rejected,omitempty"`
 }
 
 func requestHash(v any) string { b, _ := json.Marshal(v); return digest(string(b)) }
@@ -212,8 +223,14 @@ func replay(tx *bolt.Tx, key, hash string) (Workload, bool, error) {
 	if e != nil {
 		return Workload{}, true, e
 	}
+	if r.Cancelled {
+		return Workload{}, true, conflict("creation was cancelled")
+	}
 	if r.Hash != hash {
 		return Workload{}, true, conflict("idempotency key was used with a different request")
+	}
+	if r.Rejected != "" {
+		return Workload{}, true, &apiError{422, r.Rejected}
 	}
 	w, e := get[Workload](tx, "workloads", r.WorkloadID)
 	return w, true, e
@@ -290,7 +307,7 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 		if e != nil {
 			return Node{}, nil, e
 		}
-		if !n.Enabled || !n.Ready || s.now().Sub(n.LastSeen) > heartbeatTTL || m.Priority < priority {
+		if !n.Enabled || !n.Ready || !n.ResourceReports || s.now().Sub(n.LastSeen) > heartbeatTTL || m.Priority < priority {
 			continue
 		}
 		cpu, memory, slots := n.CPUMillis, n.MemoryMiB, n.MaxWorkloads
@@ -299,8 +316,8 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 			if w.NodeID != n.ID || w.ObservedState == "deleted" {
 				continue
 			}
-			cpu -= w.Spec.CPUMillis
-			memory -= w.Spec.MemoryMiB
+			cpu -= w.resources().CPUMillis
+			memory -= w.resources().MemoryMiB
 			slots--
 			for _, p := range w.Spec.Ports {
 				used[p.HostPort] = true
@@ -396,7 +413,8 @@ func (s *Service) SetState(key, id, state string) (Workload, error) {
 			return conflict("deleted workloads cannot be revived")
 		}
 		if w.DesiredState != state {
-			if state != "deleted" && (w.ObservedRevision != w.Revision || w.ObservedState == "error") {
+			// 停止与删除可抢占尚未确认的创建/升级，运行必须等待上一修订收敛。
+			if state == "running" && (w.ObservedRevision != w.Revision || w.ObservedState == "error") {
 				return conflict("wait for the current operation to finish")
 			}
 			w.DesiredState = state
@@ -432,6 +450,10 @@ func (s *Service) Report(nodeID, id string, r Report) (Workload, error) {
 		if w.Revision != r.Revision || (r.State != "error" && r.State != w.DesiredState) || (w.ObservedState == "deleted" && r.State != "deleted") {
 			return conflict("observation does not match current desired revision")
 		}
+		// 旧 Agent 会忽略资源目标，缺少实际额度回执时不能确认付费升级。
+		if w.Resources != nil && r.State != "error" && r.State != "deleted" && (r.Resources == nil || *r.Resources != *w.Resources) {
+			return conflict("observation does not confirm requested resources")
+		}
 		w.ObservedState = r.State
 		w.ObservedRevision = r.Revision
 		w.ObservedAt = s.now().UTC()
@@ -441,7 +463,7 @@ func (s *Service) Report(nodeID, id string, r Report) (Workload, error) {
 	return w, err
 }
 
-// WorkloadPage 每页最多两个完整规格，保证最坏 JSON 转义后仍低于 16 MiB。
+// WorkloadPage 按条数和已编码字节双重限流，普通规格无需每两项发一次请求。
 type WorkloadPage struct {
 	Items []Workload `json:"items"`
 	Next  string     `json:"next,omitempty"`
@@ -456,6 +478,7 @@ func (s *Service) AgentPage(nodeID, after string) (WorkloadPage, error) {
 			return &apiError{403, "node disabled or unknown"}
 		}
 		cursor := tx.Bucket([]byte("workloads")).Cursor()
+		pageBytes := 0
 		key, value := cursor.First()
 		if after != "" {
 			key, value = cursor.Seek([]byte(after))
@@ -471,11 +494,12 @@ func (s *Service) AgentPage(nodeID, after string) (WorkloadPage, error) {
 			if w.NodeID != nodeID || w.ObservedState == "deleted" {
 				continue
 			}
-			if len(page.Items) == 2 {
-				page.Next = page.Items[1].ID
+			if len(page.Items) >= 100 || (len(page.Items) > 0 && pageBytes+len(value) > 8<<20) {
+				page.Next = page.Items[len(page.Items)-1].ID
 				break
 			}
 			page.Items = append(page.Items, w)
+			pageBytes += len(value)
 		}
 		return nil
 	})

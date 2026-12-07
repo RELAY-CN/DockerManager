@@ -61,6 +61,26 @@ func TestHTTPAuthenticationAndLifecycle(t *testing.T) {
 	if result.ObservedState != "running" {
 		t.Fatal("expected reported running state")
 	}
+	_, otherToken := nodeFixture(t, s, 2)
+	if r = request("GET", "/api/v1/agent/workloads/"+created.ID, otherToken, nil); r.Code != 404 {
+		t.Fatal("node read another node's workload")
+	}
+	if r = request("POST", "/api/v1/workloads/cancel-creation", token, map[string]string{}); r.Code != 401 {
+		t.Fatal("node cancelled service creation")
+	}
+	if r = request("POST", "/api/v1/workloads/cancel-creation", admin, map[string]string{}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	current, _ := s.Workload(created.ID)
+	if current.DesiredState != "running" {
+		t.Fatal("admin key crossed service scope")
+	}
+	if r = request("POST", "/api/v1/workloads/cancel-creation", service, map[string]string{}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if r = request("POST", "/api/v1/workloads", service, specFixture(n)); r.Code != 409 {
+		t.Fatal("cancelled create replay accepted")
+	}
 }
 
 func TestSessionOriginAndStrictJSON(t *testing.T) {

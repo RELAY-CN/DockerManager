@@ -4,7 +4,7 @@ Go 编写的单活 Docker 控制面，包含 Vue 管理面板。Agent 主动连�
 
 ![控制面与节点关系](docs/images/architecture.svg)
 
-详细边界见 [架构设计](docs/architecture.md)，请求协议见 [API](docs/api.md)。这是可独立使用的基础设施控制面；SFE 现有付费实例继续使用翼龙，尚未切换 provider。普通 named volume 不保证磁盘硬配额，第一版不提供文件管理、交互终端或跨节点数据迁移。
+详细边界见 [架构设计](docs/architecture.md)，请求协议见 [API](docs/api.md)。SFE 新购使用 DockerManager，旧付费实例继续按持久化 provider 使用翼龙。普通 named volume 不保证磁盘硬配额；当前不提供文件管理、交互终端或跨节点数据迁移，新购套餐不承诺这些能力。
 
 ## 编译与验证
 
@@ -54,6 +54,8 @@ manager.example.com {
 浏览器从 `/` 访问面板；API 固定在 `/api/v1/*`。部署后验证 `/healthz`、登录和页面静态资源。环境配置可调整 `DM_LISTEN`、`DM_DB`、`DM_WEB_DIR`，默认数据文件为 `/var/lib/dockermanager/control.db`。
 
 ## 升级与恢复
+
+SFE 切换顺序为主控 → Agent → SFE API → SFE Web。新调度只选 `ready=true` 且 `resourceReports=true` 的节点；升级 Agent 前，旧节点仍可收敛已有实例，但不接收新购。SFE API 需要配置可信目录、服务密钥和独立 Docker 套餐，详见 Service-Api 仓库的 `docs/SFE-DockerManager.md`。
 
 再次运行相同部署命令并改版本号。安装器先验证完整包和 CPU 架构，再停止服务、原子切换 `/opt/dockermanager/current` 并启动；启动失败会尝试回退旧版本。已有配置与数据库原样保留，传入新的 `--public-url` 不会覆盖旧配置；需调整时由管理员编辑 0600 配置并重启服务。
 

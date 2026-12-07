@@ -18,21 +18,22 @@ const heartbeatTTL = 45 * time.Second
 
 // Node 是管理员配置的可调度主机；容量应扣除系统与非受管容器开销。
 type Node struct {
-	ID           string    `json:"id"`
-	EngineID     string    `json:"engineId,omitempty"`
-	Name         string    `json:"name"`
-	PublicHost   string    `json:"publicHost"`
-	CPUMillis    int64     `json:"cpuMillis"`
-	MemoryMiB    int64     `json:"memoryMiB"`
-	MaxWorkloads int       `json:"maxWorkloads"`
-	PortStart    int       `json:"portStart"`
-	PortEnd      int       `json:"portEnd"`
-	Enabled      bool      `json:"enabled"`
-	Ready        bool      `json:"ready"`
-	LastSeen     time.Time `json:"lastSeen"`
-	UsedCPU      int64     `json:"usedCpuMillis"`
-	UsedMemory   int64     `json:"usedMemoryMiB"`
-	UsedSlots    int       `json:"usedSlots"`
+	ID              string    `json:"id"`
+	EngineID        string    `json:"engineId,omitempty"`
+	Name            string    `json:"name"`
+	PublicHost      string    `json:"publicHost"`
+	CPUMillis       int64     `json:"cpuMillis"`
+	MemoryMiB       int64     `json:"memoryMiB"`
+	MaxWorkloads    int       `json:"maxWorkloads"`
+	PortStart       int       `json:"portStart"`
+	PortEnd         int       `json:"portEnd"`
+	Enabled         bool      `json:"enabled"`
+	Ready           bool      `json:"ready"`
+	ResourceReports bool      `json:"resourceReports"`
+	LastSeen        time.Time `json:"lastSeen"`
+	UsedCPU         int64     `json:"usedCpuMillis"`
+	UsedMemory      int64     `json:"usedMemoryMiB"`
+	UsedSlots       int       `json:"usedSlots"`
 }
 
 // Member 定义集群内的优先级与同优先级的正权重。
@@ -72,24 +73,39 @@ type Spec struct {
 
 // Workload 区分受理意图和节点观察，删除确认前仍占用资源。
 type Workload struct {
-	ID               string    `json:"id"`
-	Spec             Spec      `json:"spec"`
-	NodeID           string    `json:"nodeId"`
-	PublicHost       string    `json:"publicHost"`
-	DesiredState     string    `json:"desiredState"`
-	ObservedState    string    `json:"observedState"`
-	Revision         uint64    `json:"revision"`
-	ObservedRevision uint64    `json:"observedRevision"`
-	Error            string    `json:"error,omitempty"`
-	CreatedAt        time.Time `json:"createdAt"`
-	ObservedAt       time.Time `json:"observedAt"`
+	ID               string     `json:"id"`
+	Spec             Spec       `json:"spec"`
+	NodeID           string     `json:"nodeId"`
+	PublicHost       string     `json:"publicHost"`
+	DesiredState     string     `json:"desiredState"`
+	ObservedState    string     `json:"observedState"`
+	Revision         uint64     `json:"revision"`
+	ObservedRevision uint64     `json:"observedRevision"`
+	Error            string     `json:"error,omitempty"`
+	CreatedAt        time.Time  `json:"createdAt"`
+	ObservedAt       time.Time  `json:"observedAt"`
+	Resources        *Resources `json:"resources,omitempty"`
+}
+
+// Resources 是只允许增加的资源目标，原始 Spec 保持不变以核对容器归属。
+type Resources struct {
+	CPUMillis int64 `json:"cpuMillis"`
+	MemoryMiB int64 `json:"memoryMiB"`
+}
+
+func (w Workload) resources() Resources {
+	if w.Resources != nil {
+		return *w.Resources
+	}
+	return Resources{CPUMillis: w.Spec.CPUMillis, MemoryMiB: w.Spec.MemoryMiB}
 }
 
 // Report 是节点对指定工作负载修订的执行回执。
 type Report struct {
-	Revision uint64 `json:"revision"`
-	State    string `json:"state"`
-	Error    string `json:"error,omitempty"`
+	Revision  uint64     `json:"revision"`
+	State     string     `json:"state"`
+	Error     string     `json:"error,omitempty"`
+	Resources *Resources `json:"resources,omitempty"`
 }
 
 type apiError struct {
