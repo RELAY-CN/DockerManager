@@ -16,7 +16,7 @@
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`resourceReports`、`lastSeen` |
+| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`lastSeen` |
 | `POST /nodes` | 管理员创建，返回 `{"node":{...},"token":"..."}`，token 仅本次可见 |
 | `PATCH /nodes/{id}` | 管理员提交 `{"enabled":true}` 或 `false` |
 | `GET /clusters` | 集群数组 |
@@ -63,17 +63,40 @@
 
 资源接口的 HTTP 422 是已持久化的明确拒绝（节点不可升级或容量不足）；相同键和目标永远重放该拒绝，可据此退款。409、连接中断或 5xx 没有这种保证，必须重试原请求。已经受理的资源操作即使后来容量不足，也只返回原工作负载。
 
+## 文件、游戏控制台与迁移
+
+以下业务接口仅接受服务凭证，SFE 负责验证客户对实例的所有权。`POST /workloads/{id}/commands` 提交 `kind`（`file`、`console`、`logs`）、完整 `nodeId`、`revision`、`requestId`、一分钟内的 `expiresAt` 和 Base64 `payload`，返回 202 收据；用 `GET /workloads/{id}/commands/{commandId}` 查询。状态为 queued/claimed/completed/failed/expired，结果是 Base64 `result`。领取按 FIFO，过期且已领取的命令不会重放，以免游戏操作重复执行。队列、输入、结果和保留时间均有上限，满载返回 429。
+
+file 的 payload 是 JSON：`operation` 为 list/read/write/mkdir/rename/delete，`path` 为卷内相对路径。读写块为 192 KiB；write 另传 offset/total/sha256/data，read 另传 offset/version。上传最多 100 MiB，最后完整摘要一致才替换正式文件。rename 使用 target，delete 只删除文件或空目录。console 的 payload 是单行、1–8191 字节的 UTF-8 游戏命令；logs 为可选 RFC3339 起始时间，返回有时间戳的最近 200 行，最多 512 KiB，超限返回错误。不会启动容器 Shell。
+
+| 方法与相对路径 | 语义 |
+| --- | --- |
+| `POST /workloads/{id}/migrations` | 提交 sourceNodeId/targetNodeId/revision/requestId，202 返回迁移记录 |
+| `GET /workloads/{id}/migrations` | 该实例迁移历史 |
+| `GET /migrations/{id}` | 单项迁移状态 |
+| `POST /migrations/{id}/retry` | 仅恢复失败迁移，保留原目标与源卷 |
+
+两端必须启用、就绪、心跳新鲜且 `migrationSupported=true`。迁移状态为 SOURCE_STOPPING → EXPORTING → IMPORTING → CUTOVER → COMPLETED；执行失败为 FAILED_REQUIRES_RECONCILIATION。未完成时锁定实例控制，预留目标 CPU/内存/端口；升配竞态持久拒绝为 422。源停止并移除容器后归档经主控中转，目标校验恢复后事务切换，最终等待目标状态确认。归档限 10 GiB、10 万项；仅普通文件与目录，源卷保留。修复失败原因后重试，不允许手动推进阶段。
+
 ## Agent 协议
 
 Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*`，下载包地址前缀与此路径无关。
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `POST /agent/register` | `{"engineId":"<Docker Engine ID>","ready":true,"resourceReports":true}`，返回节点 |
-| `POST /agent/heartbeat` | `{"ready":true,"resourceReports":true}`，返回节点 |
+| `POST /agent/register` | `{"engineId":"<Docker Engine ID>","ready":true,"resourceReports":true,"migrationSupported":true}`，返回节点 |
+| `POST /agent/heartbeat` | `{"ready":true,"resourceReports":true,"migrationSupported":true}`，返回节点 |
 | `GET /agent/workloads?after=<游标>` | 返回 `{"items":[...],"next":"..."}`；next 为空时结束 |
 | `GET /agent/workloads/{id}` | 读取本节点单个实例的最新意图，用于执行前复核 |
 | `POST /agent/workloads/{id}/report` | `{"revision":1,"state":"running","resources":{"cpuMillis":1000,"memoryMiB":128},"error":""}` |
+| `GET /agent/commands/next` | 领取本节点最早有效命令，无命令时为 null |
+| `POST /agent/commands/{id}/complete` | 提交 `{"success":true,"result":"<Base64>","error":""}`，绑定领取节点及工作负载修订 |
+| `GET /agent/migrations` | 当前节点可执行的导出或导入任务 |
+| `GET /agent/migrations/{id}` | 仅源或目标节点可读，用于恢复后清理归档 |
+| `POST /agent/migrations/{id}/archive` | 源上传 offset 和 Base64 data，单块最多 256 KiB |
+| `GET /agent/migrations/{id}/archive?offset=0` | 目标下载分块，返回 offset/data/size |
+| `POST /agent/migrations/{id}/complete` | 提交 size/sha256，按节点身份和阶段核验后推进 |
+| `POST /agent/migrations/{id}/fail` | 暂停本节点执行阶段并记录 error |
 
 分页最多 100 项或约 8 MiB 已编码数据，单个较大规格仍单独返回；Agent 响应解码上限 16 MiB。升级后的非错误、非删除回报必须携带与目标一致的实际 resources，不能仅回传期望值。
 

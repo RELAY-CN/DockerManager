@@ -142,7 +142,7 @@ func TestRejectReservedDescendantsAndDuplicateEngine(t *testing.T) {
 			t.Fatalf("expected invalid path %s: %v", path, err)
 		}
 	}
-	if _, err := s.Register(other.ID, "engine-"+n.ID, true, true); statusOf(err) != 409 {
+	if _, err := s.Register(other.ID, "engine-"+n.ID, true, true, true); statusOf(err) != 409 {
 		t.Fatalf("expected duplicate engine rejected: %v", err)
 	}
 }

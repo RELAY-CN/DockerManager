@@ -28,6 +28,9 @@ func (s *Service) CancelCreation(key string) (Cancellation, error) {
 		result.WorkloadID = r.WorkloadID
 		result.Deleted = r.WorkloadID == ""
 		if r.WorkloadID != "" {
+			if e := migrationLocked(tx, r.WorkloadID); e != nil {
+				return e
+			}
 			w, e := get[Workload](tx, "workloads", r.WorkloadID)
 			if e != nil {
 				return e
@@ -75,6 +78,9 @@ func (s *Service) SetResources(key, id string, target Resources) (Workload, erro
 			return e
 		}
 		current := w.resources()
+		if e := migrationLocked(tx, id); e != nil {
+			return reject("workload migration is in progress")
+		}
 		if w.DesiredState == "deleted" || w.ObservedRevision != w.Revision || w.ObservedState != w.DesiredState {
 			return conflict("wait for the current operation to finish")
 		}
@@ -88,7 +94,7 @@ func (s *Service) SetResources(key, id string, target Resources) (Workload, erro
 		if !n.Enabled || !n.Ready || !n.ResourceReports || s.now().Sub(n.LastSeen) > heartbeatTTL {
 			return reject("node is not ready")
 		}
-		allWorkloads, e := all[Workload](tx, "workloads")
+		allWorkloads, e := allocatedWorkloads(tx)
 		if e != nil {
 			return e
 		}

@@ -146,20 +146,105 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		}
 		return s.SetResources(digest(r.Header.Get("X-Request-Scope")+":"+r.Header.Get("Idempotency-Key")), r.PathValue("id"), body)
 	})
+	// 扩展控制接口只接受业务服务凭证；管理员会话不能代替后端调用。
+	a.routeServiceOnly(mux, "GET /api/v1/workloads/{id}/commands/{commandId}", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		command, err := s.Command(r.PathValue("commandId"))
+		if err == nil && command.WorkloadID != r.PathValue("id") {
+			return nil, errNotFound
+		}
+		return command, err
+	})
+	a.routeServiceOnly(mux, "POST /api/v1/workloads/{id}/commands", 202, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body CommandRequest
+		if e := decode(w, r, &body); e != nil {
+			return nil, e
+		}
+		if body.WorkloadID != "" && body.WorkloadID != r.PathValue("id") {
+			return nil, invalid("workloadId does not match path")
+		}
+		body.WorkloadID = r.PathValue("id")
+		return s.EnqueueWorkloadCommand(body)
+	})
+	a.routeServiceOnly(mux, "POST /api/v1/workloads/{id}/migrations", 202, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body MigrationRequest
+		if e := decode(w, r, &body); e != nil {
+			return nil, e
+		}
+		body.WorkloadID = r.PathValue("id")
+		return s.StartMigration(body)
+	})
+	a.routeServiceOnly(mux, "GET /api/v1/migrations/{id}", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.GetMigration(r.PathValue("id")) })
+	a.routeServiceOnly(mux, "GET /api/v1/workloads/{id}/migrations", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return s.WorkloadMigrations(r.PathValue("id"))
+	})
+	a.routeServiceOnly(mux, "POST /api/v1/migrations/{id}/retry", 202, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.RetryMigration(r.PathValue("id")) })
+	a.route(mux, "GET /api/v1/agent/migrations", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return s.MigrationAssignments(r.Header.Get("X-Authenticated-Node"))
+	})
+	a.route(mux, "GET /api/v1/agent/migrations/{id}", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		m, err := s.Migration(r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		node := r.Header.Get("X-Authenticated-Node")
+		if node != m.SourceNodeID && node != m.TargetNodeID {
+			return nil, errNotFound
+		}
+		return m, nil
+	})
+	a.route(mux, "POST /api/v1/agent/migrations/{id}/archive", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body MigrationChunk
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		err := s.PutMigrationChunk(r.PathValue("id"), r.Header.Get("X-Authenticated-Node"), body)
+		return map[string]bool{"ok": err == nil}, err
+	})
+	a.route(mux, "GET /api/v1/agent/migrations/{id}/archive", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+		if err != nil {
+			return nil, invalid("invalid archive offset")
+		}
+		return s.GetMigrationChunk(r.PathValue("id"), r.Header.Get("X-Authenticated-Node"), offset)
+	})
+	a.route(mux, "POST /api/v1/agent/migrations/{id}/complete", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return nil, err
+		}
+		var body struct {
+			Size   int64  `json:"size"`
+			SHA256 string `json:"sha256"`
+		}
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		return s.CompleteMigrationStep(r.PathValue("id"), r.Header.Get("X-Authenticated-Node"), body.Size, body.SHA256)
+	})
+	a.route(mux, "POST /api/v1/agent/migrations/{id}/fail", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body struct {
+			Error string `json:"error"`
+		}
+		if err := decode(w, r, &body); err != nil {
+			return nil, err
+		}
+		err := s.FailMigration(r.PathValue("id"), r.Header.Get("X-Authenticated-Node"), body.Error)
+		return map[string]bool{"ok": err == nil}, err
+	})
 	for _, path := range []string{"POST /api/v1/agent/register", "POST /api/v1/agent/heartbeat"} {
 		a.route(mux, path, "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 			var body struct {
-				Ready           bool   `json:"ready"`
-				EngineID        string `json:"engineId,omitempty"`
-				ResourceReports bool   `json:"resourceReports"`
+				Ready              bool   `json:"ready"`
+				EngineID           string `json:"engineId,omitempty"`
+				ResourceReports    bool   `json:"resourceReports"`
+				MigrationSupported bool   `json:"migrationSupported"`
 			}
 			if e := decode(w, r, &body); e != nil {
 				return nil, e
 			}
 			if r.URL.Path == "/api/v1/agent/register" {
-				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready, body.ResourceReports)
+				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported)
 			}
-			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready, body.ResourceReports)
+			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready, body.ResourceReports, body.MigrationSupported)
 		})
 	}
 	a.route(mux, "GET /api/v1/agent/workloads", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -171,6 +256,20 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 			return nil, e
 		}
 		return s.Report(r.Header.Get("X-Authenticated-Node"), r.PathValue("id"), report)
+	})
+	a.route(mux, "GET /api/v1/agent/commands/next", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return s.ClaimCommand(r.Header.Get("X-Authenticated-Node"))
+	})
+	a.route(mux, "POST /api/v1/agent/commands/{id}/complete", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body struct {
+			Success bool   `json:"success"`
+			Error   string `json:"error"`
+			Result  []byte `json:"result"`
+		}
+		if e := decode(w, r, &body); e != nil {
+			return nil, e
+		}
+		return s.CompleteCommandForNode(r.PathValue("id"), r.Header.Get("X-Authenticated-Node"), body.Success, body.Error, body.Result)
 	})
 	a.route(mux, "GET /api/v1/agent/workloads/{id}", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		workload, err := s.Workload(r.PathValue("id"))
@@ -316,6 +415,22 @@ func (a *httpAPI) route(mux *http.ServeMux, pattern, role string, success int, f
 				a.respond(w, statusOf(e), nil, e)
 				return
 			}
+		}
+		value, e := fn(w, r)
+		if e != nil {
+			a.respond(w, statusOf(e), nil, e)
+			return
+		}
+		a.respond(w, success, value, nil)
+	})
+}
+
+func (a *httpAPI) routeServiceOnly(mux *http.ServeMux, pattern string, success int, fn endpoint) {
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !tokenEquals(token, a.config.ServiceToken) {
+			a.respond(w, 401, nil, errors.New("service authentication required"))
+			return
 		}
 		value, e := fn(w, r)
 		if e != nil {

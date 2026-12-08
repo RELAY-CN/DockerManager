@@ -18,22 +18,23 @@ const heartbeatTTL = 45 * time.Second
 
 // Node 是管理员配置的可调度主机；容量应扣除系统与非受管容器开销。
 type Node struct {
-	ID              string    `json:"id"`
-	EngineID        string    `json:"engineId,omitempty"`
-	Name            string    `json:"name"`
-	PublicHost      string    `json:"publicHost"`
-	CPUMillis       int64     `json:"cpuMillis"`
-	MemoryMiB       int64     `json:"memoryMiB"`
-	MaxWorkloads    int       `json:"maxWorkloads"`
-	PortStart       int       `json:"portStart"`
-	PortEnd         int       `json:"portEnd"`
-	Enabled         bool      `json:"enabled"`
-	Ready           bool      `json:"ready"`
-	ResourceReports bool      `json:"resourceReports"`
-	LastSeen        time.Time `json:"lastSeen"`
-	UsedCPU         int64     `json:"usedCpuMillis"`
-	UsedMemory      int64     `json:"usedMemoryMiB"`
-	UsedSlots       int       `json:"usedSlots"`
+	ID                 string    `json:"id"`
+	EngineID           string    `json:"engineId,omitempty"`
+	Name               string    `json:"name"`
+	PublicHost         string    `json:"publicHost"`
+	CPUMillis          int64     `json:"cpuMillis"`
+	MemoryMiB          int64     `json:"memoryMiB"`
+	MaxWorkloads       int       `json:"maxWorkloads"`
+	PortStart          int       `json:"portStart"`
+	PortEnd            int       `json:"portEnd"`
+	Enabled            bool      `json:"enabled"`
+	Ready              bool      `json:"ready"`
+	ResourceReports    bool      `json:"resourceReports"`
+	MigrationSupported bool      `json:"migrationSupported"`
+	LastSeen           time.Time `json:"lastSeen"`
+	UsedCPU            int64     `json:"usedCpuMillis"`
+	UsedMemory         int64     `json:"usedMemoryMiB"`
+	UsedSlots          int       `json:"usedSlots"`
 }
 
 // Member 定义集群内的优先级与同优先级的正权重。

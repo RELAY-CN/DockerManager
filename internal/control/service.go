@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -13,8 +14,10 @@ import (
 
 // Service 在存储事务内保持调度、资源与幂等记录一致，可并发调用。
 type Service struct {
-	store *Store
-	now   func() time.Time
+	store              *Store
+	now                func() time.Time
+	archiveCleanupMu   sync.Mutex
+	nextArchiveCleanup time.Time
 }
 
 // NewService 创建服务；存储由调用方持有并在退出时关闭。
@@ -29,6 +32,7 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 	n.EngineID = ""
 	n.Ready = false
 	n.ResourceReports = false
+	n.MigrationSupported = false
 	n.LastSeen = time.Time{}
 	n.UsedCPU = 0
 	n.UsedMemory = 0
@@ -44,7 +48,7 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 }
 
 // Register 绑定稳定 Engine ID，拒绝同一 Docker 主机重复登记为多个容量池。
-func (s *Service) Register(id, engineID string, ready, resourceReports bool) (Node, error) {
+func (s *Service) Register(id, engineID string, ready, resourceReports, migrationSupported bool) (Node, error) {
 	if engineID == "" || len(engineID) > 200 {
 		return Node{}, invalid("engineId is required")
 	}
@@ -73,6 +77,7 @@ func (s *Service) Register(id, engineID string, ready, resourceReports bool) (No
 		n.EngineID = engineID
 		n.Ready = ready
 		n.ResourceReports = resourceReports
+		n.MigrationSupported = migrationSupported
 		n.LastSeen = s.now().UTC()
 		return put(tx, "nodes", id, n)
 	})
@@ -98,7 +103,7 @@ func (s *Service) AuthNode(token string) (string, error) {
 }
 
 // Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
-func (s *Service) Heartbeat(id string, ready, resourceReports bool) (Node, error) {
+func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupported bool) (Node, error) {
 	var n Node
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
 		var e error
@@ -115,6 +120,7 @@ func (s *Service) Heartbeat(id string, ready, resourceReports bool) (Node, error
 		n.LastSeen = s.now().UTC()
 		n.Ready = ready
 		n.ResourceReports = resourceReports
+		n.MigrationSupported = migrationSupported
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
@@ -145,7 +151,7 @@ func (s *Service) Nodes() ([]Node, error) {
 		if e != nil {
 			return e
 		}
-		ws, e := all[Workload](tx, "workloads")
+		ws, e := allocatedWorkloads(tx)
 		if e != nil {
 			return e
 		}
@@ -295,7 +301,7 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 		}
 		members = c.Members
 	}
-	workloads, err := all[Workload](tx, "workloads")
+	workloads, err := allocatedWorkloads(tx)
 	if err != nil {
 		return Node{}, nil, err
 	}
@@ -409,6 +415,9 @@ func (s *Service) SetState(key, id, state string) (Workload, error) {
 		if e != nil {
 			return e
 		}
+		if e := migrationLocked(tx, id); e != nil {
+			return e
+		}
 		if w.DesiredState == "deleted" && state != "deleted" {
 			return conflict("deleted workloads cannot be revived")
 		}
@@ -458,6 +467,9 @@ func (s *Service) Report(nodeID, id string, r Report) (Workload, error) {
 		w.ObservedRevision = r.Revision
 		w.ObservedAt = s.now().UTC()
 		w.Error = r.Error
+		if err := completeMigrationReport(tx, w); err != nil {
+			return err
+		}
 		return put(tx, "workloads", id, w)
 	})
 	return w, err

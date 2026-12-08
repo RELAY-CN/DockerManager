@@ -4,7 +4,7 @@ Go 编写的单活 Docker 控制面，包含 Vue 管理面板。Agent 主动连�
 
 ![控制面与节点关系](docs/images/architecture.svg)
 
-详细边界见 [架构设计](docs/architecture.md)，请求协议见 [API](docs/api.md)。SFE 新购使用 DockerManager，旧付费实例继续按持久化 provider 使用翼龙。普通 named volume 不保证磁盘硬配额；当前不提供文件管理、交互终端或跨节点数据迁移，新购套餐不承诺这些能力。
+详细边界见 [架构设计](docs/architecture.md)，请求协议见 [API](docs/api.md)。SFE 新购使用 DockerManager，旧付费实例继续按持久化 provider 使用翼龙。普通 named volume 不保证磁盘硬配额；SFE 新购通过 API 提供受限文件管理、游戏控制台和跨节点迁移。迁移归档限 10 GiB、10 万个文件和目录，源卷保留，暂不支持链接或特殊文件。
 
 ## 编译与验证
 
