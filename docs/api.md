@@ -16,7 +16,7 @@
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`lastSeen` |
+| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`powerActions`、`lastSeen` |
 | `POST /nodes` | 管理员创建，返回 `{"node":{...},"token":"..."}`，token 仅本次可见 |
 | `PATCH /nodes/{id}` | 管理员提交 `{"enabled":true}` 或 `false` |
 | `GET /clusters` | 集群数组 |
@@ -57,7 +57,7 @@
 | `POST /workloads` | 202 返回工作负载，表示持久化受理 |
 | `GET /workloads` | 返回全部工作负载 |
 | `GET /workloads/{id}` | 查询指定工作负载 |
-| `POST /workloads/{id}/state` | 提交 `{"state":"running"}`、`stopped` 或 `deleted`，202 返回当前记录 |
+| `POST /workloads/{id}/state` | 提交 `{"state":"running"}`、`stopped`、`deleted`、`restart` 或 `kill`，202 返回当前记录。`restart` 要求已确认运行，修订号递增且 `restartRevision` 等于新修订，期望状态保持 running；`kill` 将期望状态改为 stopped 并以零等待停止，已确认停止时不产生新修订。两者都要求节点 `powerActions=true`，否则返回 409 |
 | `POST /workloads/{id}/resources` | 幂等提交 `{"cpuMillis":2000,"memoryMiB":2048}`，仅允许增加；202 表示预留成功 |
 | `POST /workloads/cancel-creation` | 使用原创建幂等键和 `{}`，返回 `{"workloadId":"...","deleted":false}`；未发行时写取消 tombstone |
 
@@ -86,8 +86,8 @@ Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `POST /agent/register` | `{"engineId":"<Docker Engine ID>","ready":true,"resourceReports":true,"migrationSupported":true}`，返回节点 |
-| `POST /agent/heartbeat` | `{"ready":true,"resourceReports":true,"migrationSupported":true}`，返回节点 |
+| `POST /agent/register` | `{"engineId":"<Docker Engine ID>","ready":true,"resourceReports":true,"migrationSupported":true,"powerActions":true}`，返回节点 |
+| `POST /agent/heartbeat` | `{"ready":true,"resourceReports":true,"migrationSupported":true,"powerActions":true}`，返回节点 |
 | `GET /agent/workloads?after=<游标>` | 返回 `{"items":[...],"next":"..."}`；next 为空时结束 |
 | `GET /agent/workloads/{id}` | 读取本节点单个实例的最新意图，用于执行前复核 |
 | `POST /agent/workloads/{id}/report` | `{"revision":1,"state":"running","resources":{"cpuMillis":1000,"memoryMiB":128},"error":""}` |

@@ -90,7 +90,7 @@ func TestUpgradeRejectsLegacyAgentBeforeReservation(t *testing.T) {
 	n, _ := nodeFixture(t, s, 4)
 	w, _ := s.CreateWorkload("create", specFixture(n))
 	s.Report(n.ID, w.ID, Report{Revision: 1, State: "running"})
-	s.Heartbeat(n.ID, true, false, false)
+	s.Heartbeat(n.ID, true, false, false, false)
 	if _, err := s.SetResources("upgrade", w.ID, Resources{CPUMillis: 2000, MemoryMiB: 1024}); statusOf(err) != 422 {
 		t.Fatalf("legacy agent upgrade accepted: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestRejectedUpgradeCannotExecuteAfterCapacityReturns(t *testing.T) {
 func TestCreationDoesNotSelectLegacyAgent(t *testing.T) {
 	s, _ := fixture(t)
 	n, _ := nodeFixture(t, s, 4)
-	s.Heartbeat(n.ID, true, false, false)
+	s.Heartbeat(n.ID, true, false, false, false)
 	if _, err := s.CreateWorkload("create", specFixture(n)); statusOf(err) != 409 {
 		t.Fatalf("legacy node selected: %v", err)
 	}

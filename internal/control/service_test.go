@@ -25,7 +25,7 @@ func nodeFixture(t *testing.T, s *Service, slots int) (Node, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.Register(n.ID, "engine-"+n.ID, true, true, true); err != nil {
+	if _, err = s.Register(n.ID, "engine-"+n.ID, true, true, true, true); err != nil {
 		t.Fatal(err)
 	}
 	return n, token

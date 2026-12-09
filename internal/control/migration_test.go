@@ -163,7 +163,7 @@ func TestMigrationRejectsOldOrOfflineAgentsBeforeStopping(t *testing.T) {
 		if source {
 			oldID = n.ID
 		}
-		if _, err = s.Heartbeat(oldID, true, true, false); err != nil {
+		if _, err = s.Heartbeat(oldID, true, true, false, false); err != nil {
 			t.Fatal(err)
 		}
 		_, err = s.StartMigration(MigrationRequest{WorkloadID: w.ID, SourceNodeID: n.ID, TargetNodeID: target.ID, Revision: w.Revision, RequestID: "old"})

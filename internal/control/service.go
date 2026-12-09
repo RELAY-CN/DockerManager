@@ -33,6 +33,7 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 	n.Ready = false
 	n.ResourceReports = false
 	n.MigrationSupported = false
+	n.PowerActions = false
 	n.LastSeen = time.Time{}
 	n.UsedCPU = 0
 	n.UsedMemory = 0
@@ -48,7 +49,7 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 }
 
 // Register 绑定稳定 Engine ID，拒绝同一 Docker 主机重复登记为多个容量池。
-func (s *Service) Register(id, engineID string, ready, resourceReports, migrationSupported bool) (Node, error) {
+func (s *Service) Register(id, engineID string, ready, resourceReports, migrationSupported, powerActions bool) (Node, error) {
 	if engineID == "" || len(engineID) > 200 {
 		return Node{}, invalid("engineId is required")
 	}
@@ -78,6 +79,7 @@ func (s *Service) Register(id, engineID string, ready, resourceReports, migratio
 		n.Ready = ready
 		n.ResourceReports = resourceReports
 		n.MigrationSupported = migrationSupported
+		n.PowerActions = powerActions
 		n.LastSeen = s.now().UTC()
 		return put(tx, "nodes", id, n)
 	})
@@ -103,7 +105,7 @@ func (s *Service) AuthNode(token string) (string, error) {
 }
 
 // Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
-func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupported bool) (Node, error) {
+func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupported, powerActions bool) (Node, error) {
 	var n Node
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
 		var e error
@@ -121,6 +123,7 @@ func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupporte
 		n.Ready = ready
 		n.ResourceReports = resourceReports
 		n.MigrationSupported = migrationSupported
+		n.PowerActions = powerActions
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
@@ -395,9 +398,13 @@ func (s *Service) Workload(id string) (Workload, error) {
 }
 
 // SetState 幂等设置期望状态；删除可抢占失败或未确认的操作以便人工回收。
+// SetState 写入期望电源状态。restart 与 kill 是一次性动作：restart 保持运行并要求节点重启一次，
+// kill 以零等待停止。二者要求节点声明 powerActions，否则旧 Agent 会把新修订误报为已执行。
 func (s *Service) SetState(key, id, state string) (Workload, error) {
-	if state != "running" && state != "stopped" && state != "deleted" {
-		return Workload{}, invalid("state must be running, stopped or deleted")
+	switch state {
+	case "running", "stopped", "deleted", "restart", "kill":
+	default:
+		return Workload{}, invalid("state must be running, stopped, deleted, restart or kill")
 	}
 	k, err := requestKey("state/"+id, key)
 	if err != nil {
@@ -421,13 +428,44 @@ func (s *Service) SetState(key, id, state string) (Workload, error) {
 		if w.DesiredState == "deleted" && state != "deleted" {
 			return conflict("deleted workloads cannot be revived")
 		}
-		if w.DesiredState != state {
-			// 停止与删除可抢占尚未确认的创建/升级，运行必须等待上一修订收敛。
-			if state == "running" && (w.ObservedRevision != w.Revision || w.ObservedState == "error") {
-				return conflict("wait for the current operation to finish")
+		if state == "restart" || state == "kill" {
+			n, e := get[Node](tx, "nodes", w.NodeID)
+			if e != nil {
+				return e
 			}
-			w.DesiredState = state
+			if !n.PowerActions {
+				return conflict("node agent does not support restart or kill; upgrade the agent")
+			}
+		}
+		changed := false
+		switch state {
+		case "restart":
+			if w.DesiredState != "running" || w.ObservedRevision != w.Revision || w.ObservedState != "running" {
+				return conflict("restart requires a confirmed running workload")
+			}
 			w.Revision++
+			w.RestartRevision = w.Revision
+			changed = true
+		case "kill":
+			// 已确认停止时无需新修订；正在优雅停止时递增修订以抢占进行中的执行。
+			if !(w.DesiredState == "stopped" && w.ObservedRevision == w.Revision && w.ObservedState == "stopped") {
+				w.DesiredState = "stopped"
+				w.Revision++
+				w.ForceStopRevision = w.Revision
+				changed = true
+			}
+		default:
+			if w.DesiredState != state {
+				// 停止与删除可抢占尚未确认的创建/升级，运行必须等待上一修订收敛。
+				if state == "running" && (w.ObservedRevision != w.Revision || w.ObservedState == "error") {
+					return conflict("wait for the current operation to finish")
+				}
+				w.DesiredState = state
+				w.Revision++
+				changed = true
+			}
+		}
+		if changed {
 			w.Error = ""
 			if e = put(tx, "workloads", id, w); e != nil {
 				return e

@@ -31,6 +31,7 @@ type Node struct {
 	Ready              bool      `json:"ready"`
 	ResourceReports    bool      `json:"resourceReports"`
 	MigrationSupported bool      `json:"migrationSupported"`
+	PowerActions       bool      `json:"powerActions"`
 	LastSeen           time.Time `json:"lastSeen"`
 	UsedCPU            int64     `json:"usedCpuMillis"`
 	UsedMemory         int64     `json:"usedMemoryMiB"`
@@ -74,18 +75,22 @@ type Spec struct {
 
 // Workload 区分受理意图和节点观察，删除确认前仍占用资源。
 type Workload struct {
-	ID               string     `json:"id"`
-	Spec             Spec       `json:"spec"`
-	NodeID           string     `json:"nodeId"`
-	PublicHost       string     `json:"publicHost"`
-	DesiredState     string     `json:"desiredState"`
-	ObservedState    string     `json:"observedState"`
-	Revision         uint64     `json:"revision"`
-	ObservedRevision uint64     `json:"observedRevision"`
-	Error            string     `json:"error,omitempty"`
-	CreatedAt        time.Time  `json:"createdAt"`
-	ObservedAt       time.Time  `json:"observedAt"`
-	Resources        *Resources `json:"resources,omitempty"`
+	ID               string `json:"id"`
+	Spec             Spec   `json:"spec"`
+	NodeID           string `json:"nodeId"`
+	PublicHost       string `json:"publicHost"`
+	DesiredState     string `json:"desiredState"`
+	ObservedState    string `json:"observedState"`
+	Revision         uint64 `json:"revision"`
+	ObservedRevision uint64 `json:"observedRevision"`
+	// RestartRevision 等于 Revision 时，节点在保持运行的前提下重启一次容器。
+	RestartRevision uint64 `json:"restartRevision,omitempty"`
+	// ForceStopRevision 等于 Revision 时，节点以零等待停止容器。
+	ForceStopRevision uint64     `json:"forceStopRevision,omitempty"`
+	Error             string     `json:"error,omitempty"`
+	CreatedAt         time.Time  `json:"createdAt"`
+	ObservedAt        time.Time  `json:"observedAt"`
+	Resources         *Resources `json:"resources,omitempty"`
 }
 
 // Resources 是只允许增加的资源目标，原始 Spec 保持不变以核对容器归属。

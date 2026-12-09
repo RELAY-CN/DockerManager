@@ -258,14 +258,15 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 				EngineID           string `json:"engineId,omitempty"`
 				ResourceReports    bool   `json:"resourceReports"`
 				MigrationSupported bool   `json:"migrationSupported"`
+				PowerActions       bool   `json:"powerActions"`
 			}
 			if e := decode(w, r, &body); e != nil {
 				return nil, e
 			}
 			if r.URL.Path == "/api/v1/agent/register" {
-				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported)
+				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions)
 			}
-			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready, body.ResourceReports, body.MigrationSupported)
+			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions)
 		})
 	}
 	a.route(mux, "GET /api/v1/agent/workloads", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
