@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -70,6 +71,24 @@ func allocatedWorkloads(tx *bolt.Tx) ([]Workload, error) {
 	return workloads, nil
 }
 
+// maxActiveMigrations 限制同时推进的迁移数，控制集群导出与传输负载。
+const maxActiveMigrations = 2
+
+// migrationCapacity 只统计仍在推进的迁移。等待人工处理的失败记录继续由
+// migrationLocked 锁定所属实例，但不占用集群名额，避免少量失败阻塞全部迁移。
+func migrationCapacity(records []Migration) error {
+	active := 0
+	for _, m := range records {
+		if m.State != MigrationCompleted && m.State != MigrationFailedRequiresReconciliation {
+			active++
+		}
+	}
+	if active >= maxActiveMigrations {
+		return &apiError{429, fmt.Sprintf("at most %d migrations may be active", maxActiveMigrations)}
+	}
+	return nil
+}
+
 func (s *Service) StartMigration(r MigrationRequest) (Migration, error) {
 	if err := validateMigrationRequest(r); err != nil {
 		return Migration{}, err
@@ -83,7 +102,6 @@ func (s *Service) StartMigration(r MigrationRequest) (Migration, error) {
 		if err != nil {
 			return err
 		}
-		active := 0
 		for _, m := range records {
 			if m.RequestID == r.RequestID {
 				if m.WorkloadID != r.WorkloadID || m.SourceNodeID != r.SourceNodeID || m.TargetNodeID != r.TargetNodeID || m.Revision != r.Revision {
@@ -92,12 +110,9 @@ func (s *Service) StartMigration(r MigrationRequest) (Migration, error) {
 				result = m
 				return nil
 			}
-			if m.State != MigrationCompleted {
-				active++
-			}
 		}
-		if active >= 2 {
-			return &apiError{429, "at most two migrations may be active"}
+		if err := migrationCapacity(records); err != nil {
+			return err
 		}
 		if err := migrationLocked(tx, r.WorkloadID); err != nil {
 			return err
@@ -209,6 +224,14 @@ func (s *Service) RetryMigration(id string) (Migration, error) {
 		}
 		if m.State != MigrationFailedRequiresReconciliation {
 			return conflict("only a failed migration can be retried")
+		}
+		records, err := migrationRecords(tx)
+		if err != nil {
+			return err
+		}
+		// 重试使失败记录重新进入推进状态，必须与新建迁移共享同一名额。
+		if err := migrationCapacity(records); err != nil {
+			return err
 		}
 		m.State = MigrationExporting
 		if m.ArchiveSize > 0 {

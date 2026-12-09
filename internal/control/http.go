@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,6 +28,26 @@ type HTTPConfig struct {
 	ServiceToken string
 	PublicURL    string
 	WebDir       string
+	// TrustedProxies 列出可信反向代理的网段。仅当直连地址位于其中时，
+	// 登录限流才采用 X-Forwarded-For 中最右侧的非可信地址；为空时只用直连地址。
+	TrustedProxies []netip.Prefix
+}
+
+// ParseTrustedProxies 解析逗号分隔的 CIDR 列表，空字符串返回 nil。
+func ParseTrustedProxies(value string) ([]netip.Prefix, error) {
+	var result []netip.Prefix
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(item)
+		if err != nil {
+			return nil, fmt.Errorf("DM_TRUSTED_PROXIES: %w", err)
+		}
+		result = append(result, prefix.Masked())
+	}
+	return result, nil
 }
 
 type httpAPI struct {
@@ -336,13 +357,46 @@ func (a *httpAPI) sessionValid(r *http.Request) bool {
 	return e == nil && expires > time.Now().Unix() && expires <= time.Now().Add(8*time.Hour).Unix() && tokenEquals(parts[2], a.signature(parts[0]+"."+parts[1]))
 }
 
+func (a *httpAPI) trustedProxy(addr netip.Addr) bool {
+	for _, prefix := range a.config.TrustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP 返回登录限流使用的客户端地址。直连方不可信时忽略转发头，
+// 防止伪造；转发链格式错误时回退到直连地址，而不是让所有请求共用计数。
+func (a *httpAPI) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil || !a.trustedProxy(peer.Unmap()) {
+		return host
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			return host
+		}
+		if addr = addr.Unmap(); !a.trustedProxy(addr) {
+			return addr.String()
+		}
+	}
+	return host
+}
+
 func (a *httpAPI) login(w http.ResponseWriter, r *http.Request) {
 	if !a.validOrigin(r) {
 		a.respond(w, 403, nil, errors.New("untrusted origin"))
 		return
 	}
+	host := a.clientIP(r)
 	a.loginMu.Lock()
-	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	for key, value := range a.attempts {
 		if time.Since(value.window) > time.Minute {
 			delete(a.attempts, key)

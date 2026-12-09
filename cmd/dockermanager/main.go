@@ -31,7 +31,11 @@ func run() error {
 		return err
 	}
 	defer store.Close()
-	config := control.HTTPConfig{AdminToken: os.Getenv("DM_ADMIN_TOKEN"), ServiceToken: os.Getenv("DM_SERVICE_TOKEN"), PublicURL: env("DM_PUBLIC_URL", "http://127.0.0.1:8080"), WebDir: os.Getenv("DM_WEB_DIR")}
+	proxies, err := control.ParseTrustedProxies(os.Getenv("DM_TRUSTED_PROXIES"))
+	if err != nil {
+		return err
+	}
+	config := control.HTTPConfig{AdminToken: os.Getenv("DM_ADMIN_TOKEN"), ServiceToken: os.Getenv("DM_SERVICE_TOKEN"), PublicURL: env("DM_PUBLIC_URL", "http://127.0.0.1:8080"), WebDir: os.Getenv("DM_WEB_DIR"), TrustedProxies: proxies}
 	if err = control.ValidateWebDir(config.WebDir); err != nil {
 		return err
 	}

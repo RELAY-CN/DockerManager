@@ -51,7 +51,7 @@ manager.example.com {
 }
 ```
 
-浏览器从 `/` 访问面板；API 固定在 `/api/v1/*`。部署后验证 `/healthz`、登录和页面静态资源。环境配置可调整 `DM_LISTEN`、`DM_DB`、`DM_WEB_DIR`，默认数据文件为 `/var/lib/dockermanager/control.db`。
+浏览器从 `/` 访问面板；API 固定在 `/api/v1/*`。部署后验证 `/healthz`、登录和页面静态资源。环境配置可调整 `DM_LISTEN`、`DM_DB`、`DM_WEB_DIR`；放在反向代理后时把代理网段写入 `DM_TRUSTED_PROXIES`（逗号分隔 CIDR），登录限流才按真实客户端地址计数，否则所有请求共用代理地址的计数。默认数据文件为 `/var/lib/dockermanager/control.db`。
 
 ## 升级与恢复
 
