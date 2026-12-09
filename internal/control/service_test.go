@@ -31,7 +31,7 @@ func nodeFixture(t *testing.T, s *Service, slots int) (Node, string) {
 	return n, token
 }
 func specFixture(n Node) Spec {
-	return Spec{Name: "game", NodeID: n.ID, Image: "alpine:3.21", CPUMillis: 1000, MemoryMiB: 512, DataPath: "/data", Ports: []Port{{ContainerPort: 25565, Protocol: "tcp"}}}
+	return Spec{Name: "game", NodeID: n.ID, Image: "alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CPUMillis: 1000, MemoryMiB: 512, DataPath: "/data", Ports: []Port{{ContainerPort: 25565, Protocol: "tcp"}}}
 }
 
 func TestReservationIsAtomicAndSurvivesRestart(t *testing.T) {

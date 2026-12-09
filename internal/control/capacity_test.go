@@ -3,6 +3,7 @@ package control
 import (
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -44,5 +45,20 @@ func TestClientIPForwardedHeaders(t *testing.T) {
 				t.Fatalf("got %q want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestSpecRequiresImageDigest(t *testing.T) {
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	for image, ok := range map[string]bool{
+		"registry.example.com/game" + digest:      true,
+		"registry.example.com:5000/game" + digest: true,
+		"alpine:3.21":              false,
+		"alpine":                   false,
+		"alpine:3.21@sha256:short": false,
+	} {
+		if imageName.MatchString(image) != ok {
+			t.Errorf("image %q accepted=%v, want %v", image, !ok, ok)
+		}
 	}
 }

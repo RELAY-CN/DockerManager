@@ -133,7 +133,9 @@ func digest(value string) string {
 }
 
 var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-var imageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,511}$`)
+
+// imageName 只接受固定 OCI sha256 digest，防止 tag 被重新指向后在节点上运行未审核的镜像。
+var imageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/:-]{0,400}@sha256:[a-f0-9]{64}$`)
 var dataPath = regexp.MustCompile(`^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$`)
 
 func validateNode(n Node) error {
