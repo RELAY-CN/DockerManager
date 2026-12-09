@@ -45,7 +45,8 @@
 ```json
 {"name":"survival","clusterId":"<集群ID>","image":"registry.example.com/game@sha256:<digest>","cpuMillis":1000,"memoryMiB":2048,"dataPath":"/data","ports":[{"containerPort":25565,"protocol":"tcp"}],"command":["./server"],"env":{"MODE":"survival"}}
 ```
-n`image` 必须是固定的 OCI digest（`name@sha256:<64 位十六进制>`），只带 tag 的引用返回 400，防止 tag 被重新指向后运行未审核镜像。
+
+`image` 必须是固定的 OCI digest（`name@sha256:<64 位十六进制>`），只带 tag 的引用返回 400，防止 tag 被重新指向后运行未审核镜像。
 
 `nodeId` 与 `clusterId` 二选一。主机端口由主控分配，不得指定非零 `hostPort`。仅允许受支持的资源、命令数组和环境变量，不接受特权模式、宿主挂载或自定义 Docker 参数。
 
