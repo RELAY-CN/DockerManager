@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -43,11 +44,27 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Addr: env("DM_LISTEN", "127.0.0.1:8080"), Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	certFile, keyFile := os.Getenv("DM_TLS_CERT_FILE"), os.Getenv("DM_TLS_KEY_FILE")
+	tlsEnabled, err := tlsFiles(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+	addr := env("DM_LISTEN", "127.0.0.1:8080")
+	if err = listenPolicy(addr, tlsEnabled, os.Getenv("DM_ALLOW_PLAINTEXT_LISTEN") == "true"); err != nil {
+		return err
+	}
+	server := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fail := make(chan error, 1)
-	go func() { slog.Info("DockerManager listening", "address", server.Addr); fail <- server.ListenAndServe() }()
+	go func() {
+		slog.Info("DockerManager listening", "address", server.Addr, "tls", tlsEnabled)
+		if tlsEnabled {
+			fail <- server.ListenAndServeTLS(certFile, keyFile)
+			return
+		}
+		fail <- server.ListenAndServe()
+	}()
 	select {
 	case err = <-fail:
 		if errors.Is(err, http.ErrServerClosed) {
