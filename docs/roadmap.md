@@ -7,6 +7,7 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 启动 / 停止 | 已实现 | 声明式期望状态，Agent 拉取后收敛 |
+| 重启 / 强制停止 | 已实现 | 节点须上报 `powerActions=true`。SFE 提交新修订并等待节点确认，强制停止使用零秒宽限期 |
 | 控制台日志与 stdin | 已实现 | 轮询读取最近日志；stdin 只写入主进程，不提供 shell |
 | 文件管理 | 已实现 | 列表、读写、上传、下载、建目录、重命名、删除单个文件或空目录；路径逐级 `openat` + `O_NOFOLLOW` |
 | 端口分配 | 已实现 | 主控原子分配宿主端口 |
@@ -17,14 +18,6 @@
 | Web Shell | 不做 | 产品不提供 |
 
 ## 功能规划
-
-### P1 重启与强制停止
-
-涉及：主控、Agent、SFE API、SFE Web。
-
-- 主控新增重启意图：在不改变 `desiredState=running` 的前提下递增修订号并携带 `restart` 标记，Agent 收到后执行 `docker restart`，回报新修订。
-- 强制停止复用 `stopped` 状态，增加 `stopTimeoutSeconds=0` 选项，由 Agent 传给 `/containers/{id}/stop?t=0`。
-- SFE API 的 `/kill`、`/restart` 对 Docker provider 改走上述意图，不在 Web 线程内同步等待两次确认。
 
 ### P1 实时资源统计
 
@@ -66,7 +59,6 @@
 | 中 | 无磁盘配额，可写满宿主 | 同上 | 见「P2 磁盘配额」 |
 | 中 | Agent 完全信任主控，仅 TLS + 单个节点令牌 | Agent `internal/agent/runner.go` | 主控与 Agent 之间改 mTLS，或对命令签名；令牌改为文件读取 |
 | 中 | 失败迁移没有放弃 / 回滚接口，中转归档不清理 | 主控 `internal/control/migration.go` | 增加仅在未切换时可用的放弃操作：恢复源端期望状态、释放目标预留、删除归档 |
-| 中 | 管理员会话退出后仍有效，最长 8 小时 | 主控 `internal/control/http.go` | 会话写入 bbolt 并在退出时作废，或缩短有效期并加入服务端吊销列表 |
 | 低 | 端口绑定 `0.0.0.0`，Docker iptables 规则绕过主机防火墙 | Agent `internal/agent/docker.go` | 增加节点级绑定地址配置，文档说明 `DOCKER-USER` 链 |
 | 低 | 卷内存在符号链接或特殊文件时迁移整体失败 | Agent `internal/agent/archive_linux.go` | 导出时跳过并在结果中列出，而不是中止 |
 | 低 | 未设置 ulimit（如 `nofile`） | Agent 容器 HostConfig | 模板或节点配置提供默认 ulimit |

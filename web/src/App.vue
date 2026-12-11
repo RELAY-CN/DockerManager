@@ -29,6 +29,7 @@ const confirmation = ref<HTMLDialogElement>();
 const pending = ref<{ title: string; description: string; action: () => Promise<void> }>();
 const now = ref(Date.now());
 const lastUpdated = ref('');
+let sessionVersion = 0;
 let timer: ReturnType<typeof setInterval>;
 const online = (node: Node) => node.enabled && node.ready && now.value - Date.parse(node.lastSeen) < 45000;
 const onlineCount = computed(() => nodes.value.filter(online).length);
@@ -40,27 +41,36 @@ const states: Record<string, string> = { pending: '等待交付', running: '运�
 const converged = (w: Workload) => w.revision === w.observedRevision && w.desiredState === w.observedState;
 const address = (w: Workload, port: number) => `${w.publicHost.includes(':') ? `[${w.publicHost}]` : w.publicHost}:${port}`;
 
+function clearSession() {
+  // 旧会话的列表响应可能在退出或重新登录后才到达。
+  sessionVersion++;
+  refreshing.value = false; authenticated.value = false; createdToken.value = '';
+  nodes.value = []; clusters.value = []; workloads.value = [];
+  notice.value = ''; pending.value = undefined; formBusy.value = false;
+  form.value?.close(); confirmation.value?.close();
+}
 function fail(cause: unknown) {
-  if (cause instanceof APIError && cause.status === 401) {
-    authenticated.value = false;
-    createdToken.value = '';
-    form.value?.close();
-    confirmation.value?.close();
-  }
+  if (cause instanceof APIError && cause.status === 401) clearSession();
   error.value = cause instanceof Error ? cause.message : '请求失败，请重试';
 }
 async function refresh() {
   if (refreshing.value) return;
+  const version = sessionVersion;
   refreshing.value = true;
   try {
     const result = await Promise.all([
       request<Node[]>('/nodes'), request<Cluster[]>('/clusters'), request<Workload[]>('/workloads')
     ]);
+    if (version !== sessionVersion) return;
     [nodes.value, clusters.value, workloads.value] = result.map(value => value || []) as [Node[], Cluster[], Workload[]];
     authenticated.value = true;
     lastUpdated.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  } catch (cause) { fail(cause); }
-  finally { refreshing.value = false; initializing.value = false; }
+  } catch (cause) {
+    if (version === sessionVersion) fail(cause);
+  } finally {
+    if (version === sessionVersion) refreshing.value = false;
+    initializing.value = false;
+  }
 }
 async function login() {
   busy.value = true; error.value = '';
@@ -72,8 +82,7 @@ async function logout() {
   busy.value = true;
   try {
     await request('/session', 'DELETE');
-    authenticated.value = false; createdToken.value = ''; nodes.value = []; clusters.value = []; workloads.value = [];
-    error.value = ''; notice.value = '';
+    clearSession(); error.value = '';
   } catch (cause) { fail(cause); }
   finally { busy.value = false; }
 }

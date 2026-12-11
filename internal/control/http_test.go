@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHTTPAuthenticationAndLifecycle(t *testing.T) {
@@ -124,5 +125,69 @@ func TestSessionOriginAndStrictJSON(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != 400 {
 		t.Fatalf("expected unknown field rejected, got %d", w.Code)
+	}
+}
+
+func TestAdminSessionLifecycle(t *testing.T) {
+	s, _ := fixture(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	const origin = "https://panel.example"
+	cfg := HTTPConfig{AdminToken: strings.Repeat("a", 32), ServiceToken: strings.Repeat("s", 32), PublicURL: origin}
+	h, err := Handler(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, requestOrigin string, session *http.Cookie, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(`{"token":"`+cfg.AdminToken+`"}`))
+		r.Header.Set("Origin", requestOrigin)
+		r.Header.Set("Content-Type", "application/json")
+		if session != nil {
+			r.AddCookie(session)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s: want %d, got %d", method, path, want, w.Code)
+		}
+		return w
+	}
+	const sessionPath = "/api/v1/session"
+	first := request("POST", sessionPath, origin, nil, 200).Result().Cookies()[0]
+	second := request("POST", sessionPath, origin, nil, 200).Result().Cookies()[0]
+	request("DELETE", sessionPath, "", first, 403)
+	request("GET", "/api/v1/nodes", origin, first, 200)
+	expired := request("DELETE", sessionPath, origin, first, 200).Result().Cookies()[0]
+	if expired.Name != first.Name || expired.Path != first.Path || expired.MaxAge >= 0 {
+		t.Fatal("logout must expire the same browser cookie")
+	}
+	request("GET", "/api/v1/nodes", origin, first, 401)
+	request("DELETE", sessionPath, origin, first, 200)
+	request("GET", "/api/v1/nodes", origin, second, 200)
+	now = now.Add(sessionLifetime)
+	request("GET", "/api/v1/nodes", origin, second, 401)
+	third := request("POST", sessionPath, origin, nil, 200).Result().Cookies()[0]
+	h, err = Handler(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request("GET", "/api/v1/nodes", origin, third, 401)
+}
+
+func TestAdminSessionCapacityReclaimsExpiredEntries(t *testing.T) {
+	s, _ := fixture(t)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	a := &httpAPI{service: s, sessions: make(map[string]time.Time)}
+	for i := 0; i < maxAdminSessions; i++ {
+		a.sessions[randomID()] = now.Add(sessionLifetime)
+	}
+	if _, err := a.newSession(); err == nil || statusOf(err) != 429 {
+		t.Fatalf("want capacity rejection, got %v", err)
+	}
+	now = now.Add(sessionLifetime)
+	if _, err := a.newSession(); err != nil || len(a.sessions) != 1 {
+		t.Fatalf("expired entries must free capacity: size %d, err %v", len(a.sessions), err)
 	}
 }

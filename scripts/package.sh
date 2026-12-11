@@ -14,7 +14,7 @@ test -f web/dist/index.html || { echo "run pnpm build in web first" >&2; exit 1;
 mkdir -p "$stage/web" "$stage/docs/images"
 cp -R web/dist/. "$stage/web/"
 cp docs/images/architecture.svg "$stage/docs/images/"
-cp docs/architecture.md docs/api.md "$stage/docs/"
+cp docs/architecture.md docs/api.md docs/roadmap.md "$stage/docs/"
 cp scripts/deploy.py deploy/config.env.example "deploy/$project.service" README.md "$stage/"
 printf '%s\n' "$version" > "$stage/VERSION"
 mkdir -p dist

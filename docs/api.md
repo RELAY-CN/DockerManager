@@ -10,7 +10,7 @@
 | 服务 `DM_SERVICE_TOKEN` | 读取节点/集群、创建/查询/操作工作负载 |
 | 节点 token | 仅 `/agent/*`，且只能领取和报告分配给该节点的工作负载 |
 
-服务和 Agent 使用 `Authorization: Bearer <凭证>`。管理员浏览器通过 `POST /session` 提交 `{"token":"<管理员凭证>"}`，成功后取得 8 小时有效的 HttpOnly、SameSite=Strict cookie；HTTPS 时设置 Secure。浏览器登录和修改请求的 `Origin` 必须匹配 `DM_PUBLIC_URL`。`DELETE /session` 退出。不要把管理员或服务凭证写入前端配置。
+服务和 Agent 使用 `Authorization: Bearer <凭证>`。管理员浏览器通过 `POST /session` 提交 `{"token":"<管理员凭证>"}`，成功后取得最长 8 小时有效的 HttpOnly、SameSite=Strict cookie，HTTPS 时设置 Secure。浏览器登录和修改请求的 `Origin` 必须匹配 `DM_PUBLIC_URL`。`DELETE /session` 立即撤销当前会话，其他设备可继续使用。单活主控在内存中保存最多 1024 个有效会话，满额时新登录返回 429。主控重启或升级后，浏览器需重新登录。
 
 ## 节点与集群
 

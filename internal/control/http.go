@@ -1,10 +1,7 @@
 package control
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,13 +47,20 @@ func ParseTrustedProxies(value string) ([]netip.Prefix, error) {
 	return result, nil
 }
 
+const (
+	sessionLifetime  = 8 * time.Hour
+	maxAdminSessions = 1024
+)
+
 type httpAPI struct {
-	service  *Service
-	config   HTTPConfig
-	origin   string
-	secure   bool
-	loginMu  sync.Mutex
-	attempts map[string]loginAttempt
+	service   *Service
+	config    HTTPConfig
+	origin    string
+	secure    bool
+	loginMu   sync.Mutex
+	attempts  map[string]loginAttempt
+	sessionMu sync.Mutex
+	sessions  map[string]time.Time
 }
 
 type loginAttempt struct {
@@ -85,7 +89,7 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 			host = "[" + host + "]"
 		}
 	}
-	a := &httpAPI{service: s, config: c, origin: u.Scheme + "://" + host, secure: u.Scheme == "https", attempts: map[string]loginAttempt{}}
+	a := &httpAPI{service: s, config: c, origin: u.Scheme + "://" + host, secure: u.Scheme == "https", attempts: map[string]loginAttempt{}, sessions: make(map[string]time.Time)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if _, e := s.Clusters(); e != nil {
@@ -100,7 +104,12 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 			a.respond(w, 403, nil, errors.New("untrusted origin"))
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "dm_session", Value: "", Path: "/api/v1", MaxAge: -1, HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode})
+		if cookie, err := r.Cookie("dm_session"); err == nil {
+			a.sessionMu.Lock()
+			delete(a.sessions, digest(cookie.Value))
+			a.sessionMu.Unlock()
+		}
+		a.setSessionCookie(w, "", -1)
 		a.respond(w, 200, map[string]bool{"ok": true}, nil)
 	})
 	a.route(mux, "GET /api/v1/nodes", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.Nodes() })
@@ -340,22 +349,36 @@ func tokenEquals(got, want string) bool {
 	return len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 func (a *httpAPI) validOrigin(r *http.Request) bool { return r.Header.Get("Origin") == a.origin }
-func (a *httpAPI) signature(value string) string {
-	m := hmac.New(sha256.New, []byte(a.config.AdminToken))
-	m.Write([]byte(value))
-	return hex.EncodeToString(m.Sum(nil))
+func (a *httpAPI) setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: "dm_session", Value: value, Path: "/api/v1", MaxAge: maxAge, HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode})
 }
+
+func (a *httpAPI) newSession() (string, error) {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	now := a.service.now()
+	for key, expires := range a.sessions {
+		if !expires.After(now) {
+			delete(a.sessions, key)
+		}
+	}
+	// 单活主控只保留有效会话。满额时保留其他设备的登录状态。
+	if len(a.sessions) >= maxAdminSessions {
+		return "", &apiError{429, "too many active administrator sessions"}
+	}
+	value := randomID()
+	a.sessions[digest(value)] = now.Add(sessionLifetime)
+	return value, nil
+}
+
 func (a *httpAPI) sessionValid(r *http.Request) bool {
 	c, e := r.Cookie("dm_session")
 	if e != nil {
 		return false
 	}
-	parts := strings.Split(c.Value, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	expires, e := strconv.ParseInt(parts[0], 10, 64)
-	return e == nil && expires > time.Now().Unix() && expires <= time.Now().Add(8*time.Hour).Unix() && tokenEquals(parts[2], a.signature(parts[0]+"."+parts[1]))
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	return a.sessions[digest(c.Value)].After(a.service.now())
 }
 
 func (a *httpAPI) trustedProxy(addr netip.Addr) bool {
@@ -429,9 +452,12 @@ func (a *httpAPI) login(w http.ResponseWriter, r *http.Request) {
 		a.respond(w, 401, nil, errors.New("invalid administrator token"))
 		return
 	}
-	value := fmt.Sprintf("%d.%s", time.Now().Add(8*time.Hour).Unix(), randomID())
-	value += "." + a.signature(value)
-	http.SetCookie(w, &http.Cookie{Name: "dm_session", Value: value, Path: "/api/v1", MaxAge: 8 * 3600, HttpOnly: true, Secure: a.secure, SameSite: http.SameSiteStrictMode})
+	value, err := a.newSession()
+	if err != nil {
+		a.respond(w, statusOf(err), nil, err)
+		return
+	}
+	a.setSessionCookie(w, value, int(sessionLifetime/time.Second))
 	a.respond(w, 200, map[string]bool{"ok": true}, nil)
 }
 
