@@ -145,7 +145,7 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		return s.CreateCluster(c)
 	})
 	a.route(mux, "GET /api/v1/workloads", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.Workloads("") })
-	a.route(mux, "GET /api/v1/workloads/{id}", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.Workload(r.PathValue("id")) })
+	a.route(mux, "GET /api/v1/workloads/{id}", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.WorkloadDetail(r.PathValue("id")) })
 	a.route(mux, "POST /api/v1/workloads", "service", 202, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var spec Spec
 		if e := decode(w, r, &spec); e != nil {
@@ -263,19 +263,31 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 	for _, path := range []string{"POST /api/v1/agent/register", "POST /api/v1/agent/heartbeat"} {
 		a.route(mux, path, "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 			var body struct {
-				Ready              bool   `json:"ready"`
-				EngineID           string `json:"engineId,omitempty"`
-				ResourceReports    bool   `json:"resourceReports"`
-				MigrationSupported bool   `json:"migrationSupported"`
-				PowerActions       bool   `json:"powerActions"`
+				Ready              bool           `json:"ready"`
+				EngineID           string         `json:"engineId,omitempty"`
+				ResourceReports    bool           `json:"resourceReports"`
+				MigrationSupported bool           `json:"migrationSupported"`
+				PowerActions       bool           `json:"powerActions"`
+				Metrics            []AgentMetrics `json:"metrics"`
 			}
 			if e := decode(w, r, &body); e != nil {
 				return nil, e
 			}
+			id := r.Header.Get("X-Authenticated-Node")
+			var n Node
+			var err error
 			if r.URL.Path == "/api/v1/agent/register" {
-				return s.Register(r.Header.Get("X-Authenticated-Node"), body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions)
+				if body.Metrics != nil {
+					return nil, invalid("metrics require a heartbeat")
+				}
+				n, err = s.Register(id, body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions)
+			} else {
+				n, err = s.Heartbeat(id, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions, body.Metrics...)
 			}
-			return s.Heartbeat(r.Header.Get("X-Authenticated-Node"), body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions)
+			return struct {
+				Node
+				MetricsSupported bool `json:"metricsSupported"`
+			}{n, true}, err
 		})
 	}
 	a.route(mux, "GET /api/v1/agent/workloads", "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {

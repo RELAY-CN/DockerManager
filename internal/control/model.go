@@ -38,6 +38,12 @@ type Node struct {
 	UsedSlots          int       `json:"usedSlots"`
 }
 
+// NodeCapacity 在节点列表中展示实时端口余量，包括端口用尽时的零值。
+type NodeCapacity struct {
+	Node
+	FreePorts int `json:"freePorts"`
+}
+
 // Member 定义集群内的优先级与同优先级的正权重。
 type Member struct {
 	NodeID   string `json:"nodeId"`
@@ -93,6 +99,44 @@ type Workload struct {
 	Resources         *Resources `json:"resources,omitempty"`
 }
 
+// WorkloadMetrics 只保留节点最新一次已校验样本，不属于持久化工作负载规格。
+type WorkloadMetrics struct {
+	revision       uint64
+	CPUPercent     float64   `json:"cpuPercent"`
+	MemoryBytes    int64     `json:"memoryBytes"`
+	NetworkRxBytes int64     `json:"networkRxBytes"`
+	NetworkTxBytes int64     `json:"networkTxBytes"`
+	SampledAt      time.Time `json:"sampledAt"`
+}
+
+// AgentMetrics 用指针区分未上报的计数和实际的零读数。
+type AgentMetrics struct {
+	WorkloadID     string   `json:"workloadId"`
+	Revision       uint64   `json:"revision"`
+	CPUPercent     *float64 `json:"cpuPercent"`
+	MemoryBytes    *int64   `json:"memoryBytes"`
+	NetworkRxBytes *int64   `json:"networkRxBytes"`
+	NetworkTxBytes *int64   `json:"networkTxBytes"`
+}
+
+func (m AgentMetrics) valid() bool {
+	const maxMetricBytes = int64(1 << 60)
+	validBytes := func(n *int64) bool { return n != nil && *n >= 0 && *n <= maxMetricBytes }
+	return workloadID.MatchString(m.WorkloadID) && m.Revision > 0 &&
+		m.CPUPercent != nil && *m.CPUPercent >= 0 && *m.CPUPercent <= 102400 &&
+		validBytes(m.MemoryBytes) && validBytes(m.NetworkRxBytes) && validBytes(m.NetworkTxBytes)
+}
+
+// WorkloadDetail 仅为单实例详情附带仍然有效的采样。
+type WorkloadDetail struct {
+	Workload
+	Metrics *WorkloadMetrics `json:"metrics,omitempty"`
+}
+
+func (w Workload) confirmedRunning() bool {
+	return w.DesiredState == "running" && w.ObservedState == "running" && w.ObservedRevision == w.Revision
+}
+
 // Resources 是只允许增加的资源目标，原始 Spec 保持不变以核对容器归属。
 type Resources struct {
 	CPUMillis int64 `json:"cpuMillis"`
@@ -138,6 +182,7 @@ func digest(value string) string {
 }
 
 var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var workloadID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 // imageName 只接受固定 OCI sha256 digest，防止 tag 被重新指向后在节点上运行未审核的镜像。
 var imageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/:-]{0,400}@sha256:[a-f0-9]{64}$`)

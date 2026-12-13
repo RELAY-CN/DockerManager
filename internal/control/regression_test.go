@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -36,6 +37,9 @@ func TestStaticPanelAndAPIFallback(t *testing.T) {
 
 func TestAgentPagingAndDisabledTransaction(t *testing.T) {
 	s, _ := fixture(t)
+	// 大规格编码在模拟器的竞态检测下可能超过心跳期限，分页测试固定节点在线时间。
+	now := time.Now().UTC()
+	s.now = func() time.Time { return now }
 	n, _ := nodeFixture(t, s, 20)
 	for i := 0; i < 12; i++ {
 		spec := specFixture(n)

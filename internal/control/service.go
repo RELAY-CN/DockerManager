@@ -18,10 +18,14 @@ type Service struct {
 	now                func() time.Time
 	archiveCleanupMu   sync.Mutex
 	nextArchiveCleanup time.Time
+	metricsMu          sync.RWMutex
+	metrics            map[string]map[string]WorkloadMetrics
 }
 
 // NewService 创建服务；存储由调用方持有并在退出时关闭。
-func NewService(store *Store) *Service { return &Service{store: store, now: time.Now} }
+func NewService(store *Store) *Service {
+	return &Service{store: store, now: time.Now, metrics: make(map[string]map[string]WorkloadMetrics)}
+}
 
 // CreateNode 创建节点库存并返回只展示一次的注册凭证。
 func (s *Service) CreateNode(n Node) (Node, string, error) {
@@ -81,6 +85,7 @@ func (s *Service) Register(id, engineID string, ready, resourceReports, migratio
 		n.MigrationSupported = migrationSupported
 		n.PowerActions = powerActions
 		n.LastSeen = s.now().UTC()
+		s.replaceMetrics(id, nil)
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
@@ -105,7 +110,17 @@ func (s *Service) AuthNode(token string) (string, error) {
 }
 
 // Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
-func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupported, powerActions bool) (Node, error) {
+func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupported, powerActions bool, samples ...AgentMetrics) (Node, error) {
+	if len(samples) > 1000 {
+		return Node{}, invalid("too many workload metrics")
+	}
+	seen := make(map[string]bool, len(samples))
+	for _, sample := range samples {
+		if !sample.valid() || seen[sample.WorkloadID] {
+			return Node{}, invalid("invalid or duplicate workload metrics")
+		}
+		seen[sample.WorkloadID] = true
+	}
 	var n Node
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
 		var e error
@@ -124,9 +139,40 @@ func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupporte
 		n.ResourceReports = resourceReports
 		n.MigrationSupported = migrationSupported
 		n.PowerActions = powerActions
+		snapshot := make(map[string]WorkloadMetrics, len(samples))
+		if ready {
+			for _, sample := range samples {
+				w, err := get[Workload](tx, "workloads", sample.WorkloadID)
+				if err == errNotFound {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if w.NodeID == id && w.Revision == sample.Revision && w.confirmedRunning() {
+					snapshot[w.ID] = WorkloadMetrics{
+						revision: w.Revision, SampledAt: n.LastSeen,
+						CPUPercent: *sample.CPUPercent, MemoryBytes: *sample.MemoryBytes,
+						NetworkRxBytes: *sample.NetworkRxBytes, NetworkTxBytes: *sample.NetworkTxBytes,
+					}
+				}
+			}
+		}
+		// 由写事务串行发布，读取时再与已提交的心跳时间匹配，失败的写入不能展示。
+		s.replaceMetrics(id, snapshot)
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
+}
+
+func (s *Service) replaceMetrics(id string, snapshot map[string]WorkloadMetrics) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if len(snapshot) == 0 {
+		delete(s.metrics, id)
+	} else {
+		s.metrics[id] = snapshot
+	}
 }
 
 // EnableNode 设置管理开关；禁用不删除已有容器，重新启用需新的心跳。
@@ -140,17 +186,17 @@ func (s *Service) EnableNode(id string, enabled bool) (Node, error) {
 		}
 		n.Enabled = enabled
 		n.Ready = false
+		s.replaceMetrics(id, nil)
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
 }
 
 // Nodes 返回含当前预留量与有效在线状态的节点列表。
-func (s *Service) Nodes() ([]Node, error) {
-	var nodes []Node
+func (s *Service) Nodes() ([]NodeCapacity, error) {
+	nodes := []NodeCapacity{}
 	err := s.store.db.View(func(tx *bolt.Tx) error {
-		var e error
-		nodes, e = all[Node](tx, "nodes")
+		inventory, e := all[Node](tx, "nodes")
 		if e != nil {
 			return e
 		}
@@ -158,26 +204,44 @@ func (s *Service) Nodes() ([]Node, error) {
 		if e != nil {
 			return e
 		}
-		usage := map[string]Node{}
-		for _, w := range ws {
-			if w.ObservedState == "deleted" {
-				continue
-			}
-			u := usage[w.NodeID]
-			u.UsedCPU += w.resources().CPUMillis
-			u.UsedMemory += w.resources().MemoryMiB
-			u.UsedSlots++
-			usage[w.NodeID] = u
-		}
-		for i := range nodes {
-			n := &nodes[i]
+		usage := reservations(ws)
+		for _, n := range inventory {
 			n.Ready = n.Enabled && n.Ready && s.now().Sub(n.LastSeen) <= heartbeatTTL
 			u := usage[n.ID]
-			n.UsedCPU, n.UsedMemory, n.UsedSlots = u.UsedCPU, u.UsedMemory, u.UsedSlots
+			n.UsedCPU, n.UsedMemory, n.UsedSlots = u.cpu, u.memory, u.slots
+			nodes = append(nodes, NodeCapacity{Node: n, FreePorts: n.PortEnd - n.PortStart + 1 - len(u.ports)})
 		}
 		return nil
 	})
 	return nodes, err
+}
+
+type reservation struct {
+	cpu, memory int64
+	slots       int
+	ports       map[int]bool
+}
+
+// 列表预检和实际分配共享同一份预留规则，包括尚未切换的迁移目标。
+func reservations(workloads []Workload) map[string]reservation {
+	usage := make(map[string]reservation)
+	for _, w := range workloads {
+		if w.ObservedState == "deleted" {
+			continue
+		}
+		u := usage[w.NodeID]
+		u.cpu += w.resources().CPUMillis
+		u.memory += w.resources().MemoryMiB
+		u.slots++
+		if u.ports == nil {
+			u.ports = make(map[int]bool)
+		}
+		for _, p := range w.Spec.Ports {
+			u.ports[p.HostPort] = true
+		}
+		usage[w.NodeID] = u
+	}
+	return usage
 }
 
 // CreateCluster 验证成员引用、正权重与唯一性后创建调度池。
@@ -309,6 +373,7 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 		return Node{}, nil, err
 	}
 	options := []candidate{}
+	usage := reservations(workloads)
 	priority := -1001
 	var total int64
 	for _, m := range members {
@@ -319,27 +384,15 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 		if !n.Enabled || !n.Ready || !n.ResourceReports || s.now().Sub(n.LastSeen) > heartbeatTTL || m.Priority < priority {
 			continue
 		}
-		cpu, memory, slots := n.CPUMillis, n.MemoryMiB, n.MaxWorkloads
-		used := map[int]bool{}
-		for _, w := range workloads {
-			if w.NodeID != n.ID || w.ObservedState == "deleted" {
-				continue
-			}
-			cpu -= w.resources().CPUMillis
-			memory -= w.resources().MemoryMiB
-			slots--
-			for _, p := range w.Spec.Ports {
-				used[p.HostPort] = true
-			}
-		}
-		if cpu < spec.CPUMillis || memory < spec.MemoryMiB || slots < 1 {
+		u := usage[n.ID]
+		if n.CPUMillis-u.cpu < spec.CPUMillis || n.MemoryMiB-u.memory < spec.MemoryMiB || n.MaxWorkloads <= u.slots {
 			continue
 		}
 		ports := append([]Port(nil), spec.Ports...)
 		next := n.PortStart
 		fits := true
 		for i := range ports {
-			for next <= n.PortEnd && used[next] {
+			for next <= n.PortEnd && u.ports[next] {
 				next++
 			}
 			if next > n.PortEnd {
@@ -395,6 +448,38 @@ func (s *Service) Workload(id string) (Workload, error) {
 	var w Workload
 	err := s.store.db.View(func(tx *bolt.Tx) error { var e error; w, e = get[Workload](tx, "workloads", id); return e })
 	return w, err
+}
+
+const metricsTTL = 30 * time.Second
+
+// WorkloadDetail 仅向业务服务暴露与已确认运行修订一致的临时采样。
+func (s *Service) WorkloadDetail(id string) (WorkloadDetail, error) {
+	var result WorkloadDetail
+	err := s.store.db.View(func(tx *bolt.Tx) error {
+		w, err := get[Workload](tx, "workloads", id)
+		if err != nil {
+			return err
+		}
+		result.Workload = w
+		if !w.confirmedRunning() {
+			return nil
+		}
+		s.metricsMu.RLock()
+		sample, ok := s.metrics[w.NodeID][id]
+		s.metricsMu.RUnlock()
+		if !ok || sample.revision != w.Revision || s.now().Sub(sample.SampledAt) > metricsTTL {
+			return nil
+		}
+		n, err := get[Node](tx, "nodes", w.NodeID)
+		if err != nil {
+			return err
+		}
+		if n.Enabled && n.Ready && sample.SampledAt.Equal(n.LastSeen) {
+			result.Metrics = &sample
+		}
+		return nil
+	})
+	return result, err
 }
 
 // SetState 幂等设置期望状态；删除可抢占失败或未确认的操作以便人工回收。
@@ -507,6 +592,12 @@ func (s *Service) Report(nodeID, id string, r Report) (Workload, error) {
 		w.Error = r.Error
 		if err := completeMigrationReport(tx, w); err != nil {
 			return err
+		}
+		// 同一修订也可能从故障恢复。恢复运行后必须等待新心跳，不能复用故障前的样本。
+		if !w.confirmedRunning() {
+			s.metricsMu.Lock()
+			delete(s.metrics[nodeID], id)
+			s.metricsMu.Unlock()
 		}
 		return put(tx, "workloads", id, w)
 	})

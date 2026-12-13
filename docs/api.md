@@ -16,7 +16,7 @@
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
-| `GET /nodes` | 节点数组，包括容量、资源预留、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`powerActions`、`lastSeen` |
+| `GET /nodes` | 节点数组，包括容量、资源预留、剩余宿主端口数 `freePorts`、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`powerActions`、`lastSeen` |
 | `POST /nodes` | 管理员创建，返回 `{"node":{...},"token":"..."}`，token 仅本次可见 |
 | `PATCH /nodes/{id}` | 管理员提交 `{"enabled":true}` 或 `false` |
 | `GET /clusters` | 集群数组 |
@@ -38,6 +38,8 @@
 
 调度先选有容量的最高优先级，同级按正权重随机分配；节点跨集群共享物理资源额度。节点禁用、未注册、Docker 未就绪、不支持资源回执或心跳超过 45 秒不接受新调度。
 
+列表与调度共用资源预留规则，包含未确认删除的实例和切换前的迁移目标。`freePorts` 为 0 表示端口已用尽，旧主控省略该字段时余量未知。单台节点须同时满足 CPU、内存、实例槽位和端口需求，最终以创建事务为准。
+
 ## 工作负载与幂等
 
 `POST /workloads` 和 `POST /workloads/{id}/state` 必须携带 `Idempotency-Key`。创建示例：
@@ -56,7 +58,7 @@
 | --- | --- |
 | `POST /workloads` | 202 返回工作负载，表示持久化受理 |
 | `GET /workloads` | 返回全部工作负载 |
-| `GET /workloads/{id}` | 查询指定工作负载 |
+| `GET /workloads/{id}` | 查询指定工作负载，有有效采样时附带 `metrics` |
 | `POST /workloads/{id}/state` | 提交 `{"state":"running"}`、`stopped`、`deleted`、`restart` 或 `kill`，202 返回当前记录。`restart` 要求已确认运行，修订号递增且 `restartRevision` 等于新修订，期望状态保持 running；`kill` 将期望状态改为 stopped 并以零等待停止，已确认停止时不产生新修订。两者都要求节点 `powerActions=true`，否则返回 409 |
 | `POST /workloads/{id}/resources` | 幂等提交 `{"cpuMillis":2000,"memoryMiB":2048}`，仅允许增加；202 表示预留成功 |
 | `POST /workloads/cancel-creation` | 使用原创建幂等键和 `{}`，返回 `{"workloadId":"...","deleted":false}`；未发行时写取消 tombstone |
@@ -103,6 +105,22 @@ Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*
 分页最多 100 项或约 8 MiB 已编码数据，单个较大规格仍单独返回；Agent 响应解码上限 16 MiB。升级后的非错误、非删除回报必须携带与目标一致的实际 resources，不能仅回传期望值。
 
 Engine 与节点身份绑定；换 Engine 不得复用节点身份重建本地数据。回报状态为 `running`、`stopped`、`deleted` 或 `error`，过期修订或不符合期望的回报被拒绝。不能报告其他节点的工作负载。网络故障、500 或身份错误不能等同于容器已删除。
+
+### 可选实例统计
+
+注册及心跳响应的 `metricsSupported=true` 表示主控支持统计。Agent 收到该标记后可在后续心跳提交最多 1000 个样本。注册请求不带样本。旧 Agent 可继续发送原心跳。
+
+```json
+{"ready":true,"resourceReports":true,"migrationSupported":true,"powerActions":true,"metrics":[{"workloadId":"0123456789abcdef0123456789abcdef","revision":3,"cpuPercent":125.5,"memoryBytes":67108864,"networkRxBytes":0,"networkTxBytes":4096}]}
+```
+
+每项六个字段均必填。重复实例、缺失计数、负数或超限返回 400。主控仅采纳属于该节点、修订一致且已确认运行的样本。每次成功心跳替换节点整份内存快照，省略或空数组会清空。单实例详情中的统计示例如下。
+
+```json
+{"metrics":{"cpuPercent":125.5,"memoryBytes":67108864,"networkRxBytes":0,"networkTxBytes":4096,"sampledAt":"2026-12-13T12:00:00Z"}}
+```
+
+CPU 单核为 100%，内存为工作集字节数，网络为容器各接口累计收发字节，重建后可归零。`sampledAt` 为主控收到心跳的 UTC 时间。超过 30 秒、节点未就绪、修订变化、运行未确认或主控重启后省略 `metrics`。采样不落库，不参与调度或升配确认。工作负载列表和 Agent 拉取接口不返回采样。
 
 ## 错误处理
 

@@ -15,16 +15,10 @@
 | 安装脚本 / 变量 | 部分 | 仅管理员模板（固定 digest、命令、环境变量），用户不可修改 |
 | 崩溃自动重启 | 部分 | Docker `unless-stopped` 与期望状态收敛，无崩溃识别、退避与通知 |
 | 节点心跳 | 部分 | 心跳不含主机资源与磁盘指标 |
+| 实例实时统计 | 已实现 | Agent 随心跳上报 CPU、内存工作集和累计网络收发，主控只保留最新一批，SFE 概览轮询展示。超过 30 秒隐藏，无历史曲线 |
 | Web Shell | 不做 | 产品不提供 |
 
 ## 功能规划
-
-### P1 实时资源统计
-
-涉及：Agent、主控、SFE API。
-
-- Agent 读取 Docker `/containers/{id}/stats?stream=false`，按固定周期随心跳上报 CPU、内存、网络累计值。
-- 主控只保存最近一次采样，不做时序存储；SFE `status` 接口填充 `metricsAvailable=true`。
 
 ### P2 磁盘配额
 
