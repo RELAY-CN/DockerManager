@@ -233,17 +233,20 @@ func (s *Service) RetryMigration(id string) (Migration, error) {
 		if err := migrationCapacity(records); err != nil {
 			return err
 		}
-		m.State = MigrationExporting
-		if m.ArchiveSize > 0 {
-			m.State = MigrationImporting
-		}
 		w, err := get[Workload](tx, "workloads", m.WorkloadID)
 		if err != nil {
 			return err
 		}
-		// 已切换的失败只恢复目标收敛，不能重新导入或重启源端。
-		if w.NodeID == m.TargetNodeID {
+		switch {
+		case w.NodeID == m.TargetNodeID:
 			m.State = MigrationCutover
+		case m.ArchiveSize > 0:
+			m.State = MigrationImporting
+		case m.Source.Revision == m.Revision:
+			// 源快照仍是迁移前的修订，必须等停机确认后再分派导出。
+			m.State = MigrationSourceStopping
+		default:
+			m.State = MigrationExporting
 		}
 		m.Error = ""
 		m.Version++
@@ -442,19 +445,23 @@ func completeMigrationReport(tx *bolt.Tx, w Workload) error {
 		return err
 	}
 	for _, m := range records {
-		if m.WorkloadID == w.ID && (m.State == MigrationCutover || m.State == MigrationFailedRequiresReconciliation) && w.NodeID == m.TargetNodeID && w.ObservedRevision == w.Revision {
-			if w.ObservedState == w.DesiredState {
-				m.State, m.Error = MigrationCompleted, ""
-			} else if w.ObservedState == "error" {
-				m.State, m.Error = MigrationFailedRequiresReconciliation, w.Error
-			} else {
-				continue
-			}
-			m.UpdatedAt = w.ObservedAt
-			m.Version++
-			if err := put(tx, migrationsBucket, m.ID, m); err != nil {
-				return err
-			}
+		if m.WorkloadID != w.ID || w.ObservedRevision != w.Revision {
+			continue
+		}
+		stopping := m.State == MigrationSourceStopping && w.NodeID == m.SourceNodeID
+		cutover := (m.State == MigrationCutover || m.State == MigrationFailedRequiresReconciliation) && w.NodeID == m.TargetNodeID
+		switch {
+		case (stopping || cutover) && w.ObservedState == "error":
+			m.State, m.Error = MigrationFailedRequiresReconciliation, w.Error
+		case cutover && w.ObservedState == w.DesiredState:
+			m.State, m.Error = MigrationCompleted, ""
+		default:
+			continue
+		}
+		m.UpdatedAt = w.ObservedAt
+		m.Version++
+		if err := put(tx, migrationsBucket, m.ID, m); err != nil {
+			return err
 		}
 	}
 	return nil

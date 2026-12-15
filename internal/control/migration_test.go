@@ -11,7 +11,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-func exportingMigration(t *testing.T) (*Service, Migration) {
+func stoppingMigration(t *testing.T) (*Service, Migration) {
 	t.Helper()
 	s, _ := fixture(t)
 	source, _ := nodeFixture(t, s, 2)
@@ -27,15 +27,84 @@ func exportingMigration(t *testing.T) (*Service, Migration) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, _ = s.Workload(w.ID)
-	if _, err = s.Report(source.ID, w.ID, Report{Revision: w.Revision, State: "stopped"}); err != nil {
+	return s, m
+}
+
+func exportingMigration(t *testing.T) (*Service, Migration) {
+	t.Helper()
+	s, m := stoppingMigration(t)
+	w, _ := s.Workload(m.WorkloadID)
+	if _, err := s.Report(m.SourceNodeID, w.ID, Report{Revision: w.Revision, State: "stopped"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.MigrationAssignments(source.ID); err != nil {
+	if _, err := s.MigrationAssignments(m.SourceNodeID); err != nil {
 		t.Fatal(err)
 	}
 	m, _ = s.Migration(m.ID)
 	return s, m
+}
+
+func TestMigrationStopFailureRequiresConfirmedStopBeforeExport(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recoveredBeforeRetry=%t", recovered), func(t *testing.T) {
+			s, m := stoppingMigration(t)
+			w, _ := s.Workload(m.WorkloadID)
+			if _, err := s.Report(m.SourceNodeID, w.ID, Report{Revision: w.Revision, State: "error", Error: "stop failed"}); err != nil {
+				t.Fatal(err)
+			}
+			failed, err := s.Migration(m.ID)
+			if err != nil || failed.State != MigrationFailedRequiresReconciliation || failed.Error != "stop failed" || failed.Version != m.Version+1 {
+				t.Fatalf("stop failure: %s %q v%d %v", failed.State, failed.Error, failed.Version, err)
+			}
+			if _, err := s.SetState("blocked", w.ID, "running"); statusOf(err) != 409 {
+				t.Fatal("source unlocked", err)
+			}
+			if err := migrationCapacity([]Migration{failed, {State: MigrationExporting}}); err != nil {
+				t.Fatal("failed stop still occupies a migration slot", err)
+			}
+			confirmStop := func() {
+				t.Helper()
+				if _, err := s.Report(m.SourceNodeID, w.ID, Report{Revision: w.Revision, State: "stopped"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if recovered {
+				confirmStop()
+				if items, err := s.MigrationAssignments(m.SourceNodeID); err != nil || len(items) != 0 {
+					t.Fatal("export before retry", items, err)
+				}
+			}
+			retry, err := s.RetryMigration(m.ID)
+			if err != nil || retry.State != MigrationSourceStopping || retry.Error != "" {
+				t.Fatal(retry.State, retry.Error, err)
+			}
+			if !recovered {
+				if items, err := s.MigrationAssignments(m.SourceNodeID); err != nil || len(items) != 0 {
+					t.Fatal("export before stop", items, err)
+				}
+				confirmStop()
+			}
+			items, err := s.MigrationAssignments(m.SourceNodeID)
+			if err != nil || len(items) != 1 || items[0].ID != m.ID || items[0].State != MigrationExporting || items[0].Source.Revision != w.Revision {
+				t.Fatal("missing stopped snapshot", items, err)
+			}
+			data := bytes.Repeat([]byte("archive"), 300)
+			if err := s.PutMigrationChunk(m.ID, m.SourceNodeID, MigrationChunk{Data: data}); err != nil {
+				t.Fatal(err)
+			}
+			for _, node := range []string{m.SourceNodeID, m.TargetNodeID} {
+				if _, err := s.CompleteMigrationStep(m.ID, node, int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.Report(m.TargetNodeID, w.ID, Report{Revision: m.Target.Revision, State: "running"}); err != nil {
+				t.Fatal(err)
+			}
+			if done, err := s.Migration(m.ID); err != nil || done.State != MigrationCompleted {
+				t.Fatal(done.State, err)
+			}
+		})
+	}
 }
 
 func TestMigrationResumesPartiallyWrittenChunk(t *testing.T) {
