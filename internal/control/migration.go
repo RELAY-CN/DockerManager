@@ -124,6 +124,10 @@ func (s *Service) StartMigration(r MigrationRequest) (Migration, error) {
 		if w.NodeID != r.SourceNodeID || w.Revision != r.Revision || w.DesiredState == "deleted" || w.ObservedRevision != w.Revision || w.ObservedState != w.DesiredState {
 			return conflict("workload is not ready for migration")
 		}
+		// 历史实例可能只有 tag。目标必须重新创建容器，在预留资源和停源之前拒绝。
+		if !imageName.MatchString(w.Spec.Image) {
+			return conflict("migration requires an image pinned by SHA-256 digest")
+		}
 		sourceNode, err := get[Node](tx, "nodes", w.NodeID)
 		if err != nil {
 			return err

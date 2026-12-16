@@ -13,10 +13,18 @@
 | 端口分配 | 已实现 | 主控原子分配宿主端口 |
 | 跨节点迁移 | 已实现 | 状态机 + 修订号；失败记录锁定实例但不占集群名额 |
 | 安装脚本 / 变量 | 部分 | 仅管理员模板（固定 digest、命令、环境变量），用户不可修改 |
-| 崩溃自动重启 | 部分 | Docker `unless-stopped` 与期望状态收敛，无崩溃识别、退避与通知 |
+| 崩溃自动重启 | 部分 | Docker `unless-stopped` 负责重启。Agent 确认新进程运行满 2 秒，退出或重启时报告退出码、OOM 标志和重启次数。尚无连续崩溃停机策略或通知 |
+| 文件描述符与日志 | 已实现 | 新建容器的每进程 `nofile` 软硬限制均为 65536，`json-file` 非阻塞写入，缓冲 1m，轮转 10m × 3 |
 | 节点心跳 | 部分 | 心跳不含主机资源与磁盘指标 |
 | 实例实时统计 | 已实现 | Agent 随心跳上报 CPU、内存工作集和累计网络收发，主控只保留最新一批，SFE 概览轮询展示。超过 30 秒隐藏，无历史曲线 |
 | Web Shell | 不做 | 产品不提供 |
+
+## 与 Wings 和 Panel 的取舍
+
+- [Wings v1.13.6 的日志设置](https://github.com/pterodactyl/wings/blob/v1.13.6/config/config_docker.go#L116-L119)默认使用非阻塞模式。Agent 采用同一模式，保留原日志驱动和轮转容量。缓冲满时 Docker 会丢弃新日志，游戏进程可以继续输出。
+- [Wings 的崩溃处理](https://github.com/pterodactyl/wings/blob/v1.13.6/server/crash.go#L47-L90)会检查退出码、OOM 和上次崩溃时间，[默认间隔为 60 秒](https://github.com/pterodactyl/wings/blob/v1.13.6/config/config.go#L271-L283)。这里保留 Docker 在 Agent 离线时的自动重启能力。2 秒观察期用于减少刚启动就退出时的错误交付，无法判断游戏是否已开放连接。
+- [Panel v1.15.3 电源接口](https://github.com/pterodactyl/panel/blob/v1.15.3/app/Http/Controllers/Api/Client/Servers/PowerController.php#L25-L34)下发动作、记录活动后返回空响应。SFE 收到主控的 202 后继续等待同一修订的实际状态，执行失败时保留订单。
+- [Wings 的容器配置](https://github.com/pterodactyl/wings/blob/v1.13.6/environment/docker/container.go#L292-L324)使用只读根文件系统和临时目录。现有模板可能向数据卷以外的路径写入文件，启用前需逐个验证启动、更新和存档恢复。
 
 ## 功能规划
 
@@ -55,7 +63,6 @@
 | 中 | 失败迁移没有放弃 / 回滚接口，中转归档不清理 | 主控 `internal/control/migration.go` | 增加仅在未切换时可用的放弃操作：恢复源端期望状态、释放目标预留、删除归档 |
 | 低 | 端口绑定 `0.0.0.0`，Docker iptables 规则绕过主机防火墙 | Agent `internal/agent/docker.go` | 增加节点级绑定地址配置，文档说明 `DOCKER-USER` 链 |
 | 低 | 卷内存在符号链接或特殊文件时迁移整体失败 | Agent `internal/agent/archive_linux.go` | 导出时跳过并在结果中列出，而不是中止 |
-| 低 | 未设置 ulimit（如 `nofile`） | Agent 容器 HostConfig | 模板或节点配置提供默认 ulimit |
 | 低 | 生产环境开启 Swagger，仅 Basic Auth 保护 | SFE API `application.yml` | 按环境关闭 `springdoc`，或限制来源地址 |
 
 ## 运维待办

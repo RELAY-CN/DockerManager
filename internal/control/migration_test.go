@@ -216,6 +216,36 @@ func TestMigrationRejectsUpgradePersistently(t *testing.T) {
 	}
 }
 
+func TestMigrationRejectsLegacyImageBeforeStopping(t *testing.T) {
+	s, _ := fixture(t)
+	source, _ := nodeFixture(t, s, 2)
+	target, _ := nodeFixture(t, s, 2)
+	w, err := s.CreateWorkload("legacy", specFixture(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.Report(source.ID, w.ID, Report{Revision: w.Revision, State: "running"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟启用摘要约束前已持久化的实例。
+	w.Spec.Image = "alpine:3.21"
+	if err = s.store.db.Update(func(tx *bolt.Tx) error { return put(tx, "workloads", w.ID, w) }); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.StartMigration(MigrationRequest{WorkloadID: w.ID, SourceNodeID: source.ID, TargetNodeID: target.ID, Revision: w.Revision, RequestID: "move"})
+	if statusOf(err) != 409 {
+		t.Fatalf("expected conflict for legacy image, got %v", err)
+	}
+	current, err := s.Workload(w.ID)
+	if err != nil || current.DesiredState != "running" || current.Revision != w.Revision {
+		t.Fatal("source changed before rejection", current, err)
+	}
+	if items, err := s.WorkloadMigrations(w.ID); err != nil || len(items) != 0 {
+		t.Fatal("rejected migration locked the workload", items, err)
+	}
+}
+
 func TestMigrationRejectsOldOrOfflineAgentsBeforeStopping(t *testing.T) {
 	for _, source := range []bool{true, false} {
 		s, _ := fixture(t)

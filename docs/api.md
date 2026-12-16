@@ -80,6 +80,8 @@ file 的 payload 是 JSON：`operation` 为 list/read/write/mkdir/rename/delete�
 | `GET /migrations/{id}` | 单项迁移状态 |
 | `POST /migrations/{id}/retry` | 仅恢复失败迁移，保留原目标与源卷 |
 
+发起新迁移时，历史实例的镜像也必须带固定的 SHA-256 摘要。仅有 tag 时，主控在预留目标资源和停止源实例前返回 409，不创建迁移记录。已受理请求按原 `requestId` 重放。两端 Agent 在导出或导入前核对源、目标使用完全相同的固定镜像引用。
+
 两端必须启用、就绪、心跳新鲜且 `migrationSupported=true`。迁移状态为 SOURCE_STOPPING → EXPORTING → IMPORTING → CUTOVER → COMPLETED；执行失败为 FAILED_REQUIRES_RECONCILIATION。未完成时锁定实例控制，预留目标 CPU/内存/端口；升配竞态持久拒绝为 422。源停止并移除容器后归档经主控中转，目标校验恢复后事务切换，最终等待目标状态确认。归档限 10 GiB、10 万项；仅普通文件与目录，源卷保留。修复失败原因后重试，不允许手动推进阶段。
 
 ## Agent 协议
@@ -105,6 +107,8 @@ Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*
 分页最多 100 项或约 8 MiB 已编码数据，单个较大规格仍单独返回；Agent 响应解码上限 16 MiB。升级后的非错误、非删除回报必须携带与目标一致的实际 resources，不能仅回传期望值。
 
 Engine 与节点身份绑定；换 Engine 不得复用节点身份重建本地数据。回报状态为 `running`、`stopped`、`deleted` 或 `error`，过期修订或不符合期望的回报被拒绝。不能报告其他节点的工作负载。网络故障、500 或身份错误不能等同于容器已删除。
+
+新版 Agent 以 Docker 的 `StartedAt` 判断运行时长。进程启动未满 2 秒时，补足剩余时间后再次核对容器 ID、启动时间、运行状态、资源和端口。启动时间无效、进程变化、暂停或自动重启均不能确认 `running`。运行确认只反映容器进程状态，游戏可能仍在加载。
 
 ### 可选实例统计
 
