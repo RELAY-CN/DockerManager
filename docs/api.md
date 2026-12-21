@@ -18,7 +18,7 @@
 | --- | --- |
 | `GET /nodes` | 节点数组，包括容量、资源预留、剩余宿主端口数 `freePorts`、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`powerActions`、`lastSeen` |
 | `POST /nodes` | 管理员创建，返回 `{"node":{...},"token":"..."}`，token 仅本次可见 |
-| `PATCH /nodes/{id}` | 管理员提交 `{"enabled":true}` 或 `false` |
+| `PATCH /nodes/{id}` | 管理员可更新 `enabled`、`publicHost`、`portStart`、`portEnd` 中的一个或多个字段 |
 | `GET /clusters` | 集群数组 |
 | `POST /clusters` | 管理员提交名称与成员数组，返回集群 |
 
@@ -29,6 +29,8 @@
 ```
 
 `enabled` 省略时为 false。先配置扣除系统开销后的容量，再将一次性 token 安全交给对应 Agent。`publicHost` 是玩家连接的主机名或 IP，不含协议/端口。
+
+在「节点 → 网络设置」可编辑域名和宿主端口池。例如 PATCH 提交 `{"publicHost":"play.example.com","portStart":11111,"portEnd":11200}`。范围为 1024–65535，含两个端点。域名使用 ASCII 或 Punycode，IPv6 地址不加方括号。变更域名会更新现有实例的连接地址，保留端口和容器修订。缩小范围若排除任何已预留端口（含待删除、迁移目标），整个请求返回 409。请为 Docker 预留独占范围，另行配置 DNS、NAT 和防火墙。
 
 创建集群示例：
 
@@ -53,6 +55,15 @@
 `image` 必须是固定的 OCI digest（`name@sha256:<64 位十六进制>`），只带 tag 的引用返回 400，防止 tag 被重新指向后运行未审核镜像。
 
 `nodeId` 与 `clusterId` 二选一。主机端口由主控分配，不得指定非零 `hostPort`。仅允许受支持的资源、命令数组和环境变量，不接受特权模式、宿主挂载或自定义 Docker 参数。
+
+模板方向为容器 → 宿主。假定节点对外地址为 `play.example.com`，主控分配了 11111。
+
+| 模板 | 请求中的 ports | Docker 发布 | 玩家连接 |
+| --- | --- | --- | --- |
+| 同端口 | `[{"samePort":true,"protocol":"tcp"}]` | `0.0.0.0:11111 → 11111/tcp` | `play.example.com:11111` |
+| 固定容器端口 | `[{"containerPort":5123,"protocol":"tcp"}]` | `0.0.0.0:11111 → 5123/tcp` | `play.example.com:11111` |
+
+仅首项可用 `samePort`，要求节点列表返回 `samePortSupported=true`。此时省略 `containerPort` 或传 0，预留一个环境变量名额给主控注入的 `SERVER_PORT`。镜像须按该值监听端口。迁移到不同端口池时会重新解析并注入新值。固定模式不修改镜像环境。协议默认 TCP，也可传 `udp`。同节点每项占用一个独立宿主端口，其他节点可以复用同一数字。接口响应的 `containerPort` 和 `hostPort` 均为实际分配值。
 
 同身份范围、同接口、同幂等键和相同请求返回原结果；复用键改变内容返回 409。响应丢失后必须保留原键和原请求，不能换键重复创建。
 

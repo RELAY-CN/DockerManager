@@ -125,16 +125,11 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		return map[string]any{"node": value, "token": token}, nil
 	})
 	a.route(mux, "PATCH /api/v1/nodes/{id}", "admin", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
-		var body struct {
-			Enabled *bool `json:"enabled"`
-		}
+		var body nodePatch
 		if e := decode(w, r, &body); e != nil {
 			return nil, e
 		}
-		if body.Enabled == nil {
-			return nil, invalid("enabled is required")
-		}
-		return s.EnableNode(r.PathValue("id"), *body.Enabled)
+		return s.patchNode(r.PathValue("id"), body)
 	})
 	a.route(mux, "GET /api/v1/clusters", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.Clusters() })
 	a.route(mux, "POST /api/v1/clusters", "admin", 201, func(w http.ResponseWriter, r *http.Request) (any, error) {

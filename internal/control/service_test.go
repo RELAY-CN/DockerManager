@@ -8,6 +8,46 @@ import (
 	"time"
 )
 
+func TestSamePortAndNodeNetwork(t *testing.T) {
+	s, _ := fixture(t)
+	n, _ := nodeFixture(t, s, 3)
+	spec := specFixture(n)
+	spec.Env = map[string]string{"MODE": "test"}
+	spec.Ports = []Port{{SamePort: true}, {ContainerPort: 25000}}
+	w, err := s.CreateWorkload("mixed", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamic, fixed := w.Spec.Ports[0], w.Spec.Ports[1]
+	if dynamic.HostPort != 25001 || dynamic.ContainerPort != 25001 || fixed.ContainerPort != 25000 || fixed.HostPort != 25000 ||
+		w.Spec.Env["SERVER_PORT"] != "25001" || w.Spec.Env["MODE"] != "test" || len(spec.Env) != 1 || spec.Ports[0].ContainerPort != 0 {
+		t.Fatalf("invalid mappings or mutated input: %+v %+v", w.Spec, spec)
+	}
+	if replay, err := s.CreateWorkload("mixed", spec); err != nil || replay.ID != w.ID {
+		t.Fatal(replay, err)
+	}
+	for _, ports := range [][]Port{
+		{{SamePort: true, ContainerPort: 5123}}, {{SamePort: true, HostPort: 11111}},
+		{{ContainerPort: 5123}, {SamePort: true}}, {{SamePort: true}, {SamePort: true}},
+	} {
+		spec.Ports = ports
+		if err := validateSpec(&spec); statusOf(err) != 400 {
+			t.Fatalf("invalid mapping allowed: %+v", ports)
+		}
+	}
+	spec.Ports = []Port{{SamePort: true}}
+	spec.Env["SERVER_PORT"] = "5123"
+	if err := validateSpec(&spec); statusOf(err) != 400 {
+		t.Fatal("accepted conflicting SERVER_PORT")
+	}
+	for _, host := range []string{"0.0.0.0", "::", "a..b", "bad\thost", "https://game", "game:80", "-game", "999.1.1.1"} {
+		n.PublicHost = host
+		if err := validateNode(n); statusOf(err) != 400 {
+			t.Errorf("accepted invalid host %q", host)
+		}
+	}
+}
+
 func fixture(t *testing.T) (*Service, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.db")

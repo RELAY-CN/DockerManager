@@ -44,7 +44,8 @@ type Node struct {
 // NodeCapacity 在节点列表中展示实时端口余量，包括端口用尽时的零值。
 type NodeCapacity struct {
 	Node
-	FreePorts int `json:"freePorts"`
+	FreePorts         int  `json:"freePorts"`
+	SamePortSupported bool `json:"samePortSupported"`
 }
 
 // Member 定义集群内的优先级与同优先级的正权重。
@@ -66,6 +67,8 @@ type Port struct {
 	ContainerPort int    `json:"containerPort"`
 	Protocol      string `json:"protocol"`
 	HostPort      int    `json:"hostPort"`
+	// SamePort 仅用于主端口。创建时不传端口号，分配和迁移后保留标志与解析后的两个端口。
+	SamePort bool `json:"samePort,omitempty"`
 }
 
 // Spec 是受信任服务调用方的创建快照，禁止任意宿主挂载与特权配置。
@@ -194,14 +197,29 @@ var workloadID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var imageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._/:-]{0,400}@sha256:[a-f0-9]{64}$`)
 var dataPath = regexp.MustCompile(`^/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$`)
 
+var hostLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+func validPublicHost(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsUnspecified() && !ip.IsMulticast()
+	}
+	if len(host) > 253 || strings.Trim(host, "0123456789.") == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !hostLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
 func validateNode(n Node) error {
 	if strings.TrimSpace(n.Name) == "" || len(n.Name) > 100 {
 		return invalid("name must contain 1..100 characters")
 	}
-	if n.PublicHost == "" || len(n.PublicHost) > 253 || strings.ContainsAny(n.PublicHost, "/ :?#@\\\r\n") {
-		if net.ParseIP(n.PublicHost) == nil {
-			return invalid("publicHost must be a host name or IP without a scheme or port")
-		}
+	if !validPublicHost(n.PublicHost) {
+		return invalid("publicHost must be a host name or IP without a scheme or port")
 	}
 	if n.CPUMillis < 100 || n.CPUMillis > 1_024_000 || n.MemoryMiB < 64 || n.MemoryMiB > 16_777_216 || n.MaxWorkloads < 1 || n.MaxWorkloads > 1000 {
 		return invalid("invalid node capacity")
@@ -258,8 +276,17 @@ func validateSpec(s *Spec) error {
 		if p.Protocol == "" {
 			p.Protocol = "tcp"
 		}
-		if p.ContainerPort < 1 || p.ContainerPort > 65535 || (p.Protocol != "tcp" && p.Protocol != "udp") || p.HostPort != 0 {
-			return invalid("ports require containerPort, tcp/udp and no hostPort")
+		if (p.Protocol != "tcp" && p.Protocol != "udp") || p.HostPort != 0 {
+			return invalid("ports require tcp/udp and no hostPort")
+		}
+		if p.SamePort {
+			if _, set := s.Env["SERVER_PORT"]; i != 0 || p.ContainerPort != 0 || set || len(s.Env) >= 100 {
+				return invalid("samePort requires the first port, no containerPort and a free SERVER_PORT environment slot")
+			}
+			continue
+		}
+		if p.ContainerPort < 1 || p.ContainerPort > 65535 {
+			return invalid("invalid containerPort")
 		}
 		key := fmt.Sprintf("%d/%s", p.ContainerPort, p.Protocol)
 		if seen[key] {

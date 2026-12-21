@@ -3,8 +3,10 @@ package control
 import (
 	"crypto/rand"
 	"encoding/json"
+	"maps"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -191,6 +193,20 @@ func (s *Service) replaceMetrics(id string, snapshot map[string]WorkloadMetrics)
 
 // EnableNode 设置管理开关；禁用不删除已有容器，重新启用需新的心跳。
 func (s *Service) EnableNode(id string, enabled bool) (Node, error) {
+	return s.patchNode(id, nodePatch{Enabled: &enabled})
+}
+
+type nodePatch struct {
+	Enabled    *bool   `json:"enabled"`
+	PublicHost *string `json:"publicHost"`
+	PortStart  *int    `json:"portStart"`
+	PortEnd    *int    `json:"portEnd"`
+}
+
+func (s *Service) patchNode(id string, patch nodePatch) (Node, error) {
+	if patch == (nodePatch{}) {
+		return Node{}, invalid("provide enabled, publicHost, portStart or portEnd")
+	}
 	var n Node
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
 		var e error
@@ -198,12 +214,63 @@ func (s *Service) EnableNode(id string, enabled bool) (Node, error) {
 		if e != nil {
 			return e
 		}
-		n.Enabled = enabled
-		n.Ready = false
-		s.replaceMetrics(id, nil)
+		if patch.PublicHost != nil || patch.PortStart != nil || patch.PortEnd != nil {
+			if err := updateNetwork(tx, &n, patch); err != nil {
+				return err
+			}
+		}
+		if patch.Enabled != nil {
+			n.Enabled = *patch.Enabled
+			n.Ready = false
+			s.replaceMetrics(id, nil)
+		}
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
+}
+
+func updateNetwork(tx *bolt.Tx, n *Node, patch nodePatch) error {
+	previous := *n
+	if patch.PublicHost != nil {
+		n.PublicHost = *patch.PublicHost
+	}
+	if patch.PortStart != nil {
+		n.PortStart = *patch.PortStart
+	}
+	if patch.PortEnd != nil {
+		n.PortEnd = *patch.PortEnd
+	}
+	if err := validateNode(*n); err != nil {
+		return err
+	}
+	if n.PortStart > previous.PortStart || n.PortEnd < previous.PortEnd {
+		ws, err := allocatedWorkloads(tx)
+		if err != nil {
+			return err
+		}
+		for port := range reservations(ws)[n.ID].ports {
+			if port < n.PortStart || port > n.PortEnd {
+				return conflict("port range excludes reserved host port " + strconv.Itoa(port))
+			}
+		}
+	}
+	if n.PublicHost == previous.PublicHost {
+		return nil
+	}
+	// 只更新正式实例的连接信息，不触碰容器规格、修订和迁移预留。
+	ws, err := all[Workload](tx, "workloads")
+	if err != nil {
+		return err
+	}
+	for _, w := range ws {
+		if w.NodeID == n.ID && w.ObservedState != "deleted" {
+			w.PublicHost = n.PublicHost
+			if err := put(tx, "workloads", w.ID, w); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Nodes 返回含当前预留量与有效在线状态的节点列表。
@@ -224,7 +291,7 @@ func (s *Service) Nodes() ([]NodeCapacity, error) {
 			u := usage[n.ID]
 			n.UsedCPU, n.UsedMemory, n.UsedSlots = u.cpu, u.memory, u.slots
 			n.UsedDisk = u.disk
-			nodes = append(nodes, NodeCapacity{Node: n, FreePorts: n.PortEnd - n.PortStart + 1 - len(u.ports)})
+			nodes = append(nodes, NodeCapacity{Node: n, FreePorts: n.PortEnd - n.PortStart + 1 - len(u.ports), SamePortSupported: true})
 		}
 		return nil
 	})
@@ -348,7 +415,7 @@ func (s *Service) CreateWorkload(key string, spec Spec) (Workload, error) {
 		if e != nil {
 			return e
 		}
-		spec.Ports = ports
+		spec.assignPorts(ports)
 		w = Workload{ID: randomID(), Spec: spec, NodeID: n.ID, PublicHost: n.PublicHost, DesiredState: "running", ObservedState: "pending", Revision: 1, CreatedAt: s.now().UTC()}
 		if e = put(tx, "workloads", w.ID, w); e != nil {
 			return e
@@ -363,6 +430,53 @@ type candidate struct {
 	weight   int64
 	priority int
 	ports    []Port
+}
+
+func (spec *Spec) assignPorts(ports []Port) {
+	spec.Ports = ports
+	if len(ports) == 0 || !ports[0].SamePort {
+		return
+	}
+	// 迁移时重新注入目标端口，不改写源实例或幂等请求中的环境变量。
+	env := make(map[string]string, len(spec.Env)+1)
+	maps.Copy(env, spec.Env)
+	env["SERVER_PORT"] = strconv.Itoa(ports[0].ContainerPort)
+	spec.Env = env
+}
+
+func allocatePorts(n Node, reserved map[int]bool, requested []Port) ([]Port, bool) {
+	ports := append([]Port(nil), requested...)
+	next := n.PortStart
+	primary := 0
+	for i, p := range ports {
+		if p.SamePort {
+			// 同号主端口不能覆盖同协议的固定容器端口。跳过的宿主端口仍可供后续映射使用。
+			blocked := make(map[int]bool)
+			for _, other := range ports[1:] {
+				if other.Protocol == p.Protocol {
+					blocked[other.ContainerPort] = true
+				}
+			}
+			primary = n.PortStart
+			for primary <= n.PortEnd && (reserved[primary] || blocked[primary]) {
+				primary++
+			}
+			if primary > n.PortEnd {
+				return nil, false
+			}
+			ports[i].HostPort, ports[i].ContainerPort = primary, primary
+			continue
+		}
+		for next <= n.PortEnd && (reserved[next] || next == primary) {
+			next++
+		}
+		if next > n.PortEnd {
+			return nil, false
+		}
+		ports[i].HostPort = next
+		next++
+	}
+	return ports, true
 }
 
 func weighted(items []candidate, draw int64) candidate {
@@ -407,20 +521,7 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 		if n.CPUMillis-u.cpu < spec.CPUMillis || n.MemoryMiB-u.memory < spec.MemoryMiB || n.MaxWorkloads <= u.slots {
 			continue
 		}
-		ports := append([]Port(nil), spec.Ports...)
-		next := n.PortStart
-		fits := true
-		for i := range ports {
-			for next <= n.PortEnd && u.ports[next] {
-				next++
-			}
-			if next > n.PortEnd {
-				fits = false
-				break
-			}
-			ports[i].HostPort = next
-			next++
-		}
+		ports, fits := allocatePorts(n, u.ports, spec.Ports)
 		if !fits {
 			continue
 		}

@@ -131,6 +131,58 @@ func TestMigrationResumesPartiallyWrittenChunk(t *testing.T) {
 	}
 }
 
+func TestSamePortMigrationUsesTargetPoolAndLatestHost(t *testing.T) {
+	s, _ := fixture(t)
+	source, _ := nodeFixture(t, s, 2)
+	target, _ := nodeFixture(t, s, 2)
+	start, end := 11111, 11112
+	if _, err := s.patchNode(target.ID, nodePatch{PortStart: &start, PortEnd: &end}); err != nil {
+		t.Fatal(err)
+	}
+	spec := specFixture(source)
+	spec.Ports = []Port{{SamePort: true}}
+	w, err := s.CreateWorkload("dynamic", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Report(source.ID, w.ID, Report{Revision: w.Revision, State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.StartMigration(MigrationRequest{WorkloadID: w.ID, SourceNodeID: source.ID, TargetNodeID: target.ID, Revision: w.Revision, RequestID: "move"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Source.Spec.Env["SERVER_PORT"] != "25000" || m.Target.Spec.Env["SERVER_PORT"] != "11111" {
+		t.Fatal("wrong migration environment")
+	}
+	if _, err = s.patchNode(target.ID, nodePatch{PortStart: &end}); statusOf(err) != 409 {
+		t.Fatal("lost target reservation", err)
+	}
+	host := "moved.example"
+	if _, err = s.patchNode(target.ID, nodePatch{PublicHost: &host}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Report(source.ID, w.ID, Report{Revision: w.Revision + 1, State: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.MigrationAssignments(source.ID); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("archive"), 300)
+	if err = s.PutMigrationChunk(m.ID, source.ID, MigrationChunk{Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []string{source.ID, target.ID} {
+		if _, err = s.CompleteMigrationStep(m.ID, node, int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := s.Workloads("")
+	if err != nil || len(items) != 1 || items[0].PublicHost != host || items[0].Spec.Ports[0] != (Port{SamePort: true, Protocol: "tcp", HostPort: start, ContainerPort: start}) {
+		t.Fatal("incorrect migration cutover", items, err)
+	}
+}
+
 func TestMigrationCutoverFailureRetriesOnlyTarget(t *testing.T) {
 	s, m := exportingMigration(t)
 	data := bytes.Repeat([]byte("archive"), 300)

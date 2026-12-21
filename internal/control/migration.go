@@ -156,8 +156,8 @@ func (s *Service) StartMigration(r MigrationRequest) (Migration, error) {
 		}
 		target := w
 		target.NodeID, target.PublicHost = node.ID, node.PublicHost
-		// 原始规格除目标端口外保持不变；Resources 继续表达已购买的升级额度。
-		target.Spec.Ports = ports
+		// 只重新解析目标端口，Resources 继续表达已购买的升级额度。
+		target.Spec.assignPorts(ports)
 		target.Revision, target.ObservedRevision, target.ObservedState = w.Revision+2, 0, "pending"
 		target.Error = ""
 		stamp := s.now().UTC()
@@ -398,6 +398,12 @@ func (s *Service) CompleteMigrationStep(id, nodeID string, size int64, checksum 
 			if w.NodeID != m.SourceNodeID || w.Revision != m.Source.Revision || w.DesiredState != "stopped" {
 				return conflict("source changed before cutover")
 			}
+			// 传输期间管理员可能修改目标节点域名，切换时以节点的最新配置为准。
+			target, e := get[Node](tx, "nodes", m.TargetNodeID)
+			if e != nil {
+				return e
+			}
+			m.Target.PublicHost = target.PublicHost
 			if e = put(tx, "workloads", w.ID, m.Target); e != nil {
 				return e
 			}

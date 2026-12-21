@@ -23,6 +23,7 @@ const query = ref('');
 const showDeleted = ref(false);
 const createdToken = ref('');
 const form = ref<HTMLDialogElement>();
+const editing = ref<Node>();
 const formGeneration = ref(0);
 const formBusy = ref(false);
 const confirmation = ref<HTMLDialogElement>();
@@ -86,14 +87,18 @@ async function logout() {
   } catch (cause) { fail(cause); }
   finally { busy.value = false; }
 }
-async function openForm() {
-  error.value = ''; notice.value = ''; createdToken.value = '';
+async function openForm(node?: Node) {
+  error.value = ''; notice.value = '';
+  editing.value = node;
+  if (!node) createdToken.value = '';
   formGeneration.value += 1;
   await nextTick(); form.value?.showModal();
 }
 async function created(value?: string) {
-  form.value?.close(); createdToken.value = value || '';
-  notice.value = view.value === 'workloads' ? '创建请求已受理，Agent 将开始交付。' : '创建成功';
+  form.value?.close();
+  if (value) createdToken.value = value;
+  notice.value = editing.value ? '节点网络设置已保存' : view.value === 'workloads' ? '创建请求已受理，Agent 将开始交付。' : '创建成功';
+  editing.value = undefined;
   await refresh();
 }
 function confirm(title: string, description: string, action: () => Promise<void>) {
@@ -155,7 +160,7 @@ onUnmounted(() => clearInterval(timer));
     <div class="workspace">
       <header class="topbar"><span>基础设施 / {{ labels[view] }}</span><button class="quiet" :disabled="busy" @click="logout">退出登录</button></header>
       <main id="main" class="content">
-        <div class="page-heading"><div><p class="eyebrow">基础设施管理</p><h1>{{ labels[view] }}</h1><p class="muted">{{ descriptions[view] }}</p></div><button class="primary" @click="openForm">＋ 新建{{ labels[view] }}</button></div>
+        <div class="page-heading"><div><p class="eyebrow">基础设施管理</p><h1>{{ labels[view] }}</h1><p class="muted">{{ descriptions[view] }}</p></div><button class="primary" @click="openForm()">＋ 新建{{ labels[view] }}</button></div>
         <div v-if="error" class="alert danger" role="alert">{{ error }}<button class="quiet" @click="error = ''; refresh()">重试</button></div>
         <div v-if="notice" class="alert" role="status">{{ notice }}<button class="quiet" aria-label="关闭提示" @click="notice = ''">关闭</button></div>
         <section v-if="createdToken" class="token-panel" aria-label="新节点凭证"><h2>保存节点凭证</h2><p>凭证仅展示这一次。请复制到 Agent 部署配置中。</p><code>{{ createdToken }}</code><button @click="createdToken = ''">已保存，关闭</button></section>
@@ -164,18 +169,18 @@ onUnmounted(() => clearInterval(timer));
         <section v-if="view === 'workloads'" aria-label="工作负载列表" class="list-panel">
           <div v-if="!visibleWorkloads.length" class="empty"><h2>{{ query ? '没有匹配的工作负载' : '还没有工作负载' }}</h2><p class="muted">{{ query ? '试试其他名称或镜像。' : '先连接节点，再创建第一个容器。' }}</p></div>
           <article v-for="workload in visibleWorkloads" :key="workload.id" class="workload-row">
-            <div class="workload-main"><div class="title-line"><h2>{{ workload.spec.name }}</h2><span class="badge" :class="workload.observedState">{{ states[workload.observedState] || workload.observedState }}</span><span v-if="!converged(workload)" class="badge pending">正在同步</span></div><p class="mono muted wrap">{{ workload.spec.image }}</p><p class="hint">{{ nodeName(workload.nodeId) }} · {{ workload.spec.cpuMillis / 1000 }} 核 · {{ workload.spec.memoryMiB }} MiB</p><p v-if="!converged(workload)" class="hint">期望：{{ states[workload.desiredState] }} · 修订 {{ workload.observedRevision }} / {{ workload.revision }}</p><p v-for="port in workload.spec.ports" :key="`${port.containerPort}/${port.protocol}`" class="mono address">{{ address(workload, port.hostPort) }} <span class="hint">{{ port.protocol.toUpperCase() }} → {{ port.containerPort }}</span></p><p v-if="workload.error" class="error-text wrap" role="status">{{ workload.error }}</p><details><summary>实例标识</summary><code class="wrap">{{ workload.id }}</code></details></div>
+            <div class="workload-main"><div class="title-line"><h2>{{ workload.spec.name }}</h2><span class="badge" :class="workload.observedState">{{ states[workload.observedState] || workload.observedState }}</span><span v-if="!converged(workload)" class="badge pending">正在同步</span></div><p class="mono muted wrap">{{ workload.spec.image }}</p><p class="hint">{{ nodeName(workload.nodeId) }} · {{ workload.spec.cpuMillis / 1000 }} 核 · {{ workload.spec.memoryMiB }} MiB</p><p v-if="!converged(workload)" class="hint">期望：{{ states[workload.desiredState] }} · 修订 {{ workload.observedRevision }} / {{ workload.revision }}</p><p v-for="port in workload.spec.ports" :key="`${port.containerPort}/${port.protocol}`" class="mono address">{{ address(workload, port.hostPort) }} <span class="hint">{{ port.protocol.toUpperCase() }} · 容器 {{ port.containerPort }} → 宿主 {{ port.hostPort }}</span></p><p v-if="workload.error" class="error-text wrap" role="status">{{ workload.error }}</p><details><summary>实例标识</summary><code class="wrap">{{ workload.id }}</code></details></div>
             <div v-if="workload.desiredState !== 'deleted'" class="row-actions"><button :disabled="!converged(workload) || workload.observedState === 'running'" @click="changeState(workload, 'running')">启动</button><button :disabled="!converged(workload) || workload.observedState === 'stopped'" @click="changeState(workload, 'stopped')">停止</button><button class="danger-text" @click="changeState(workload, 'deleted')">删除</button></div>
           </article>
         </section>
         <section v-else-if="view === 'nodes'" class="node-grid" aria-label="节点列表">
           <div v-if="!nodes.length" class="empty list-panel"><h2>连接第一台主机</h2><p class="muted">新建节点后，使用节点凭证部署 Agent。</p></div>
-          <article v-for="node in nodes" :key="node.id" class="node-card"><div class="title-line"><h2>{{ node.name }}</h2><span class="badge" :class="online(node) ? 'running' : 'pending'">{{ !node.enabled ? '已禁用' : online(node) ? '可调度' : '未就绪' }}</span></div><p class="mono muted wrap">{{ node.publicHost }}</p><dl class="resources"><div><dt>CPU 预留</dt><dd>{{ node.usedCpuMillis / 1000 }} / {{ node.cpuMillis / 1000 }} 核</dd><progress :value="node.usedCpuMillis" :max="node.cpuMillis" aria-label="CPU 预留" /></div><div><dt>内存预留</dt><dd>{{ node.usedMemoryMiB }} / {{ node.memoryMiB }} MiB</dd><progress :value="node.usedMemoryMiB" :max="node.memoryMiB" aria-label="内存预留" /></div><div><dt>实例数</dt><dd>{{ node.usedSlots }} / {{ node.maxWorkloads }}</dd></div><div><dt>端口范围</dt><dd>{{ node.portStart }}–{{ node.portEnd }}</dd></div></dl><p class="hint">最后心跳：{{ node.lastSeen.startsWith('0001') ? '尚未注册' : new Date(node.lastSeen).toLocaleString('zh-CN') }}</p><button class="quiet" @click="toggleNode(node)">{{ node.enabled ? '禁用节点' : '启用节点' }}</button></article>
+          <article v-for="node in nodes" :key="node.id" class="node-card"><div class="title-line"><h2>{{ node.name }}</h2><span class="badge" :class="online(node) ? 'running' : 'pending'">{{ !node.enabled ? '已禁用' : online(node) ? '可调度' : '未就绪' }}</span></div><p class="mono muted wrap">{{ node.publicHost }}</p><dl class="resources"><div><dt>CPU 预留</dt><dd>{{ node.usedCpuMillis / 1000 }} / {{ node.cpuMillis / 1000 }} 核</dd><progress :value="node.usedCpuMillis" :max="node.cpuMillis" aria-label="CPU 预留" /></div><div><dt>内存预留</dt><dd>{{ node.usedMemoryMiB }} / {{ node.memoryMiB }} MiB</dd><progress :value="node.usedMemoryMiB" :max="node.memoryMiB" aria-label="内存预留" /></div><div><dt>实例数</dt><dd>{{ node.usedSlots }} / {{ node.maxWorkloads }}</dd></div><div><dt>端口范围</dt><dd>{{ node.portStart }}–{{ node.portEnd }}</dd></div></dl><p class="hint">最后心跳：{{ node.lastSeen.startsWith('0001') ? '尚未注册' : new Date(node.lastSeen).toLocaleString('zh-CN') }}</p><p class="hint">可用端口 {{ node.freePorts }} 个</p><button @click="openForm(node)">网络设置</button><button class="quiet" @click="toggleNode(node)">{{ node.enabled ? '禁用节点' : '启用节点' }}</button></article>
         </section>
         <section v-else class="node-grid" aria-label="集群列表"><div v-if="!clusters.length" class="empty list-panel"><h2>建立调度池</h2><p class="muted">将节点加入集群，再配置优先级与分配权重。</p></div><article v-for="cluster in clusters" :key="cluster.id" class="node-card"><h2>{{ cluster.name }}</h2><p class="hint">{{ cluster.members.length }} 个节点 · 优先使用数值更高的优先级</p><ul class="members"><li v-for="member in cluster.members" :key="member.nodeId"><span>{{ nodeName(member.nodeId) }}</span><span class="hint">优先级 {{ member.priority }} · 权重 {{ member.weight }}</span></li></ul><details><summary>集群标识</summary><code class="wrap">{{ cluster.id }}</code></details></article></section>
       </main>
     </div>
-    <dialog ref="form" aria-labelledby="create-title" @cancel="formBusy && $event.preventDefault()"><CreateForm :key="`${view}-${formGeneration}`" :kind="view" :nodes="nodes" :clusters="clusters" @busy="formBusy = $event" @created="created" @close="form?.close()" /></dialog>
+    <dialog ref="form" aria-labelledby="create-title" @cancel="formBusy && $event.preventDefault()"><CreateForm :key="`${view}-${formGeneration}`" :kind="view" :editing="editing" :nodes="nodes" :clusters="clusters" @busy="formBusy = $event" @created="created" @close="form?.close()" /></dialog>
     <dialog ref="confirmation" aria-labelledby="confirm-title" @cancel="busy && $event.preventDefault()"><h2 id="confirm-title">{{ pending?.title }}</h2><p class="muted">{{ pending?.description }}</p><div class="form-actions"><button :disabled="busy" @click="confirmation?.close()">返回</button><button class="primary" :disabled="busy" @click="execute">{{ busy ? '提交中…' : '确认操作' }}</button></div></dialog>
   </div>
 </template>

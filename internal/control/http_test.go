@@ -37,6 +37,17 @@ func TestHTTPAuthenticationAndLifecycle(t *testing.T) {
 		t.Fatalf("service must not administer nodes: %d", r.Code)
 	}
 	n, token := nodeFixture(t, s, 2)
+	path := "/api/v1/nodes/" + n.ID
+	settings := map[string]any{"publicHost": "game.example", "portStart": 11111, "portEnd": 11111}
+	if r := request("PATCH", path, service, settings); r.Code != 401 {
+		t.Fatal("service changed node settings", r.Code)
+	}
+	if r := request("PATCH", path, admin, settings); r.Code != 200 {
+		t.Fatal(r.Code, r.Body.String())
+	}
+	if r := request("GET", "/api/v1/nodes", service, nil); !strings.Contains(r.Body.String(), `"samePortSupported":true`) {
+		t.Fatal("missing port capability", r.Body.String())
+	}
 	if r := request("GET", "/api/v1/workloads", token, nil); r.Code != 401 {
 		t.Fatalf("node must not access service API: %d", r.Code)
 	}
@@ -47,6 +58,20 @@ func TestHTTPAuthenticationAndLifecycle(t *testing.T) {
 	var created Workload
 	if err = json.Unmarshal(r.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
+	}
+	if created.PublicHost != "game.example" || created.Spec.Ports[0].HostPort != 11111 || created.Spec.Ports[0].ContainerPort != 25565 {
+		t.Fatalf("wrong fixed mapping: %+v", created)
+	}
+	if r = request("PATCH", path, admin, map[string]any{"publicHost": "wrong.example", "portStart": 11112, "portEnd": 11112}); r.Code != 409 {
+		t.Fatal("reserved port removed", r.Code)
+	}
+	if r = request("PATCH", path, admin, map[string]any{"publicHost": "new.example"}); r.Code != 200 {
+		t.Fatal(r.Code, r.Body.String())
+	}
+	r = request("POST", "/api/v1/workloads", service, specFixture(n))
+	var again Workload
+	if err = json.Unmarshal(r.Body.Bytes(), &again); r.Code != 202 || err != nil || again.ID != created.ID || again.Revision != created.Revision || again.PublicHost != "new.example" || again.Spec.Ports[0] != created.Spec.Ports[0] {
+		t.Fatal("replay lost current address or changed allocation", again, err)
 	}
 	r = request("GET", "/api/v1/agent/workloads", token, nil)
 	if r.Code != 200 || !strings.Contains(r.Body.String(), created.ID) {
