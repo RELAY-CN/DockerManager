@@ -31,6 +31,9 @@ type Node struct {
 	Ready              bool      `json:"ready"`
 	ResourceReports    bool      `json:"resourceReports"`
 	MigrationSupported bool      `json:"migrationSupported"`
+	BackupSupported    bool      `json:"backupSupported"`
+	DiskMiB            int64     `json:"diskMiB"`
+	UsedDisk           int64     `json:"usedDiskMiB"`
 	PowerActions       bool      `json:"powerActions"`
 	LastSeen           time.Time `json:"lastSeen"`
 	UsedCPU            int64     `json:"usedCpuMillis"`
@@ -67,16 +70,18 @@ type Port struct {
 
 // Spec 是受信任服务调用方的创建快照，禁止任意宿主挂载与特权配置。
 type Spec struct {
-	Name      string            `json:"name"`
-	NodeID    string            `json:"nodeId,omitempty"`
-	ClusterID string            `json:"clusterId,omitempty"`
-	Image     string            `json:"image"`
-	Command   []string          `json:"command,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	CPUMillis int64             `json:"cpuMillis"`
-	MemoryMiB int64             `json:"memoryMiB"`
-	DataPath  string            `json:"dataPath"`
-	Ports     []Port            `json:"ports,omitempty"`
+	Name        string            `json:"name"`
+	NodeID      string            `json:"nodeId,omitempty"`
+	ClusterID   string            `json:"clusterId,omitempty"`
+	Image       string            `json:"image"`
+	Command     []string          `json:"command,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	CPUMillis   int64             `json:"cpuMillis"`
+	MemoryMiB   int64             `json:"memoryMiB"`
+	DataPath    string            `json:"dataPath"`
+	Ports       []Port            `json:"ports,omitempty"`
+	BackupLimit int               `json:"backupLimit,omitempty"`
+	DiskMiB     int64             `json:"diskMiB,omitempty"`
 }
 
 // Workload 区分受理意图和节点观察，删除确认前仍占用资源。
@@ -152,6 +157,7 @@ func (w Workload) resources() Resources {
 
 // Report 是节点对指定工作负载修订的执行回执。
 type Report struct {
+	DiskMiB   int64      `json:"diskMiB,omitempty"`
 	Revision  uint64     `json:"revision"`
 	State     string     `json:"state"`
 	Error     string     `json:"error,omitempty"`
@@ -207,6 +213,12 @@ func validateNode(n Node) error {
 }
 
 func validateSpec(s *Spec) error {
+	if s.DiskMiB < 0 || s.DiskMiB > 16_777_216 {
+		return invalid("invalid data volume quota")
+	}
+	if s.BackupLimit < 0 || s.BackupLimit > 20 {
+		return invalid("backupLimit must be between 0 and 20")
+	}
 	if strings.TrimSpace(s.Name) == "" || len(s.Name) > 100 {
 		return invalid("name must contain 1..100 characters")
 	}

@@ -31,7 +31,10 @@ func migrationRecords(tx *bolt.Tx) ([]Migration, error) {
 }
 
 // 失败但结果不明时继续锁定，禁止源端重启与目标形成双写。
-func migrationLocked(tx *bolt.Tx, workloadID string) error {
+func workloadLocked(tx *bolt.Tx, workloadID string) error {
+	if tx.Bucket([]byte("backupActive")).Get([]byte(workloadID)) != nil {
+		return conflict("workload backup or restore still in progress")
+	}
 	records, err := migrationRecords(tx)
 	if err != nil {
 		return err
@@ -75,7 +78,7 @@ func allocatedWorkloads(tx *bolt.Tx) ([]Workload, error) {
 const maxActiveMigrations = 2
 
 // migrationCapacity 只统计仍在推进的迁移。等待人工处理的失败记录继续由
-// migrationLocked 锁定所属实例，但不占用集群名额，避免少量失败阻塞全部迁移。
+// workloadLocked 锁定所属实例，但不占用集群名额，避免少量失败阻塞全部迁移。
 func migrationCapacity(records []Migration) error {
 	active := 0
 	for _, m := range records {
@@ -114,7 +117,7 @@ func (s *Service) StartMigration(r MigrationRequest) (Migration, error) {
 		if err := migrationCapacity(records); err != nil {
 			return err
 		}
-		if err := migrationLocked(tx, r.WorkloadID); err != nil {
+		if err := workloadLocked(tx, r.WorkloadID); err != nil {
 			return err
 		}
 		w, err := get[Workload](tx, "workloads", r.WorkloadID)
@@ -283,11 +286,14 @@ func (s *Service) PutMigrationChunk(id, nodeID string, c MigrationChunk) error {
 	if m.State != MigrationExporting {
 		return conflict("migration is not exporting")
 	}
+	return writeArchiveChunk(s.migrationArchive(id), c)
+}
+
+func writeArchiveChunk(name string, c MigrationChunk) error {
 	if c.Offset < 0 || len(c.Data) == 0 || len(c.Data) > migrationChunkSize || c.Offset > maxMigrationBytes-int64(len(c.Data)) {
 		return invalid("invalid migration chunk")
 	}
-	name := s.migrationArchive(id)
-	if err = os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0600)
@@ -329,17 +335,21 @@ func (s *Service) GetMigrationChunk(id, nodeID string, offset int64) (MigrationC
 	if m.State != MigrationImporting || offset < 0 || offset >= m.ArchiveSize {
 		return MigrationChunk{}, conflict("invalid migration download")
 	}
-	f, err := os.Open(s.migrationArchive(id))
+	return readArchiveChunk(s.migrationArchive(id), offset, m.ArchiveSize)
+}
+
+func readArchiveChunk(name string, offset, size int64) (MigrationChunk, error) {
+	f, err := os.Open(name)
 	if err != nil {
 		return MigrationChunk{}, err
 	}
 	defer f.Close()
-	b := make([]byte, min(int64(migrationChunkSize), m.ArchiveSize-offset))
+	b := make([]byte, min(int64(migrationChunkSize), size-offset))
 	n, err := f.ReadAt(b, offset)
 	if err != nil && err != io.EOF {
 		return MigrationChunk{}, err
 	}
-	return MigrationChunk{Offset: offset, Data: b[:n], Size: m.ArchiveSize}, nil
+	return MigrationChunk{Offset: offset, Data: b[:n], Size: size}, nil
 }
 
 // 源节点必须先移除停机容器并保留卷，再提交归档摘要；目标完成恢复后才允许切换。
@@ -364,33 +374,8 @@ func (s *Service) CompleteMigrationStep(id, nodeID string, size int64, checksum 
 		if m.State != MigrationExporting || size < 1024 || size > maxMigrationBytes || len(checksum) != 64 {
 			return m, conflict("invalid archive completion")
 		}
-		f, e := os.Open(s.migrationArchive(id))
-		if e != nil {
+		if e := verifyArchiveFile(s.migrationArchive(id), size, checksum); e != nil {
 			return m, e
-		}
-		hash := sha256.New()
-		count, e := io.Copy(hash, io.LimitReader(f, maxMigrationBytes+1))
-		f.Close()
-		if e != nil {
-			return m, e
-		}
-		if count != size || hex.EncodeToString(hash.Sum(nil)) != checksum {
-			return m, conflict("archive checksum mismatch")
-		}
-		// 先持久化归档目录项，再提交 IMPORTING，防止断电后记录指向丢失文件。
-		if runtime.GOOS != "windows" { // 生产主控为 Linux，Windows 仅运行协议测试。
-			dir := filepath.Dir(s.migrationArchive(id))
-			for _, name := range []string{dir, filepath.Dir(dir)} {
-				f, e := os.Open(name)
-				if e != nil {
-					return m, e
-				}
-				e = f.Sync()
-				f.Close()
-				if e != nil {
-					return m, e
-				}
-			}
 		}
 	} else if m.State != MigrationImporting || checksum != m.SHA256 || size != m.ArchiveSize {
 		return m, conflict("target has not verified the archive")
@@ -423,6 +408,35 @@ func (s *Service) CompleteMigrationStep(id, nodeID string, size int64, checksum 
 		return put(tx, migrationsBucket, m.ID, m)
 	})
 	return m, err
+}
+
+func verifyArchiveFile(name string, size int64, checksum string) error {
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(f, maxMigrationBytes+1))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if n != size || hex.EncodeToString(hash.Sum(nil)) != checksum {
+		return conflict("archive checksum mismatch")
+	}
+	// 先持久化目录项再提交可恢复的记录，避免断电后指向丢失的文件。
+	if runtime.GOOS != "windows" {
+		dir := filepath.Dir(name)
+		for _, path := range []string{dir, filepath.Dir(dir)} {
+			parent, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			if err = errors.Join(parent.Sync(), parent.Close()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) FailMigration(id, nodeID, message string) error {

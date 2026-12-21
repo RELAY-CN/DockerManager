@@ -260,6 +260,7 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		err := s.FailMigration(r.PathValue("id"), r.Header.Get("X-Authenticated-Node"), body.Error)
 		return map[string]bool{"ok": err == nil}, err
 	})
+	a.backupRoutes(mux, s)
 	for _, path := range []string{"POST /api/v1/agent/register", "POST /api/v1/agent/heartbeat"} {
 		a.route(mux, path, "node", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 			var body struct {
@@ -274,15 +275,16 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 				return nil, e
 			}
 			id := r.Header.Get("X-Authenticated-Node")
+			storage := storageFromHeaders(r)
 			var n Node
 			var err error
 			if r.URL.Path == "/api/v1/agent/register" {
 				if body.Metrics != nil {
 					return nil, invalid("metrics require a heartbeat")
 				}
-				n, err = s.Register(id, body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions)
+				n, err = s.register(id, body.EngineID, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions, storage)
 			} else {
-				n, err = s.Heartbeat(id, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions, body.Metrics...)
+				n, err = s.heartbeat(id, body.Ready, body.ResourceReports, body.MigrationSupported, body.PowerActions, storage, body.Metrics)
 			}
 			return struct {
 				Node

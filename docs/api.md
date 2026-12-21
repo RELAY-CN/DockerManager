@@ -38,7 +38,7 @@
 
 调度先选有容量的最高优先级，同级按正权重随机分配；节点跨集群共享物理资源额度。节点禁用、未注册、Docker 未就绪、不支持资源回执或心跳超过 45 秒不接受新调度。
 
-列表与调度共用资源预留规则，包含未确认删除的实例和切换前的迁移目标。`freePorts` 为 0 表示端口已用尽，旧主控省略该字段时余量未知。单台节点须同时满足 CPU、内存、实例槽位和端口需求，最终以创建事务为准。
+列表与调度共用资源预留规则，包含未确认删除的实例和切换前的迁移目标。`freePorts` 为 0 表示端口已用尽，旧主控省略该字段时余量未知。节点 `diskMiB` 是可售总额度，`usedDiskMiB` 是已预留额度，实际字节用量需在主机监测。单台节点须同时满足 CPU、内存、实例槽位、端口、磁盘和备份能力要求，最终以创建事务为准。
 
 ## 工作负载与幂等
 
@@ -47,6 +47,8 @@
 ```json
 {"name":"survival","clusterId":"<集群ID>","image":"registry.example.com/game@sha256:<digest>","cpuMillis":1000,"memoryMiB":2048,"dataPath":"/data","ports":[{"containerPort":25565,"protocol":"tcp"}],"command":["./server"],"env":{"MODE":"survival"}}
 ```
+
+创建时可另传 `"diskMiB":512,"backupLimit":3`。磁盘范围为 0–16777216 MiB，仅限制受管数据卷。手动备份数范围为 0–20。省略或为 0 表示不限制卷大小或不提供备份。新购与迁移目标须有足够的磁盘余量，正备份数还要求 `backupSupported=true`。两个字段均不能通过升配修改。
 
 `image` 必须是固定的 OCI digest（`name@sha256:<64 位十六进制>`），只带 tag 的引用返回 400，防止 tag 被重新指向后运行未审核镜像。
 
@@ -84,9 +86,25 @@ file 的 payload 是 JSON：`operation` 为 list/read/write/mkdir/rename/delete�
 
 两端必须启用、就绪、心跳新鲜且 `migrationSupported=true`。迁移状态为 SOURCE_STOPPING → EXPORTING → IMPORTING → CUTOVER → COMPLETED；执行失败为 FAILED_REQUIRES_RECONCILIATION。未完成时锁定实例控制，预留目标 CPU/内存/端口；升配竞态持久拒绝为 422。源停止并移除容器后归档经主控中转，目标校验恢复后事务切换，最终等待目标状态确认。归档限 10 GiB、10 万项；仅普通文件与目录，源卷保留。修复失败原因后重试，不允许手动推进阶段。
 
+## 停机备份与恢复
+
+仅服务凭证可访问。创建和恢复前，实例的期望与观察状态均须为 `stopped`，两者修订相同，节点可用且具备备份能力。进行中的备份或恢复会阻止切换电源、提交命令、迁移、升配、取消和删除。每节点最多 1 项，全局最多 8 项，满时返回 429。
+
+| 方法与相对路径 | 语义 |
+| --- | --- |
+| `GET /workloads/{id}/backups` | 该实例记录，按创建时间倒序 |
+| `POST /workloads/{id}/backups` | 提交 `{"action":"create","requestId":"<唯一请求号>","revision":2}`。恢复用 `"action":"restore"` 并增加 `"backupId":"<同实例的32位小写十六进制ID>"`。202 返回任务 |
+| `DELETE /workloads/{id}/backups/{backupId}` | 删除记录及主控归档，成功返回 `{"ok":true}`，保留请求号防止重复执行 |
+
+同一实例重试时保留原 `requestId` 和请求内容。创建从 `SAVING` 到 `COMPLETED`，恢复在两者之间进入 `RESTORING`。通过列表按任务 `id` 跟踪，失败读 `FAILED` 和 `error`。恢复任务的 `size` 与 `sha256` 描述切换前保存的回退副本，`targetSize` 和 `targetSha256` 描述恢复目标。恢复失败后，已封存的回退副本（`size > 0`）仍可选作恢复源。恢复后仍停机，核对存档再启动。
+
+手动副本受 `backupLimit` 限制，回退副本独立保留 2 个名额，含失败项在内总记录数上限为 `backupLimit + 10`。名额满时返回 409，确认不再需要后再删除旧记录。单个 tar 上限含头和填充为 10 GiB、10 万项，仅支持普通文件和目录。
+
 ## Agent 协议
 
 Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*`，下载包地址前缀与此路径无关。
+
+注册和每次心跳使用可选请求头 `X-DM-Backups: 1` 和 `X-DM-Disk-MiB: <可售MiB>` 宣告能力，缺失时重置相应能力。代理转发须保留这两个头。带配额实例的 `running` 回执还须在顶层返回经节点核实的 `diskMiB`，缺失或与规格不符返回 409。
 
 | 方法与相对路径 | 请求/响应 |
 | --- | --- |
@@ -103,6 +121,10 @@ Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*
 | `GET /agent/migrations/{id}/archive?offset=0` | 目标下载分块，返回 offset/data/size |
 | `POST /agent/migrations/{id}/complete` | 提交 size/sha256，按节点身份和阶段核验后推进 |
 | `POST /agent/migrations/{id}/fail` | 暂停本节点执行阶段并记录 error |
+| `GET /agent/backups` | 本节点正在保存或恢复的任务 |
+| `POST /agent/backups/{id}/archive` | 在 SAVING 上传 offset 和 Base64 data，每块至多 256 KiB |
+| `GET /agent/backups/{id}/archive?offset=0` | 在 RESTORING 用任务 ID 下载目标副本，返回 offset/data/size |
+| `POST /agent/backups/{id}/complete` | 提交当前 state、size、sha256，或 state 和错误码 error。主控核对节点和阶段，封存归档时重新校验摘要 |
 
 分页最多 100 项或约 8 MiB 已编码数据，单个较大规格仍单独返回；Agent 响应解码上限 16 MiB。升级后的非错误、非删除回报必须携带与目标一致的实际 resources，不能仅回传期望值。
 

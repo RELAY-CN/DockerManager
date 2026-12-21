@@ -10,7 +10,7 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-var buckets = []string{"nodes", "credentials", "clusters", "workloads", "requests"}
+var buckets = []string{"nodes", "credentials", "clusters", "workloads", "requests", "backups", "backupActive", "backupRequests"}
 
 // Store 持有控制面的排他数据库句柄，调用方负责 Close。
 type Store struct{ db *bolt.DB }

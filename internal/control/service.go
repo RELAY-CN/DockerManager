@@ -37,6 +37,8 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 	n.Ready = false
 	n.ResourceReports = false
 	n.MigrationSupported = false
+	n.BackupSupported = false
+	n.DiskMiB, n.UsedDisk = 0, 0
 	n.PowerActions = false
 	n.LastSeen = time.Time{}
 	n.UsedCPU = 0
@@ -54,6 +56,10 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 
 // Register 绑定稳定 Engine ID，拒绝同一 Docker 主机重复登记为多个容量池。
 func (s *Service) Register(id, engineID string, ready, resourceReports, migrationSupported, powerActions bool) (Node, error) {
+	return s.register(id, engineID, ready, resourceReports, migrationSupported, powerActions, storageCapabilities{})
+}
+
+func (s *Service) register(id, engineID string, ready, resourceReports, migrationSupported, powerActions bool, storage storageCapabilities) (Node, error) {
 	if engineID == "" || len(engineID) > 200 {
 		return Node{}, invalid("engineId is required")
 	}
@@ -80,6 +86,8 @@ func (s *Service) Register(id, engineID string, ready, resourceReports, migratio
 			}
 		}
 		n.EngineID = engineID
+		n.DiskMiB = storage.disk
+		n.BackupSupported = storage.backups
 		n.Ready = ready
 		n.ResourceReports = resourceReports
 		n.MigrationSupported = migrationSupported
@@ -111,6 +119,10 @@ func (s *Service) AuthNode(token string) (string, error) {
 
 // Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
 func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupported, powerActions bool, samples ...AgentMetrics) (Node, error) {
+	return s.heartbeat(id, ready, resourceReports, migrationSupported, powerActions, storageCapabilities{}, samples)
+}
+
+func (s *Service) heartbeat(id string, ready, resourceReports, migrationSupported, powerActions bool, storage storageCapabilities, samples []AgentMetrics) (Node, error) {
 	if len(samples) > 1000 {
 		return Node{}, invalid("too many workload metrics")
 	}
@@ -136,6 +148,8 @@ func (s *Service) Heartbeat(id string, ready, resourceReports, migrationSupporte
 		}
 		n.LastSeen = s.now().UTC()
 		n.Ready = ready
+		n.DiskMiB = storage.disk
+		n.BackupSupported = storage.backups
 		n.ResourceReports = resourceReports
 		n.MigrationSupported = migrationSupported
 		n.PowerActions = powerActions
@@ -209,6 +223,7 @@ func (s *Service) Nodes() ([]NodeCapacity, error) {
 			n.Ready = n.Enabled && n.Ready && s.now().Sub(n.LastSeen) <= heartbeatTTL
 			u := usage[n.ID]
 			n.UsedCPU, n.UsedMemory, n.UsedSlots = u.cpu, u.memory, u.slots
+			n.UsedDisk = u.disk
 			nodes = append(nodes, NodeCapacity{Node: n, FreePorts: n.PortEnd - n.PortStart + 1 - len(u.ports)})
 		}
 		return nil
@@ -217,9 +232,9 @@ func (s *Service) Nodes() ([]NodeCapacity, error) {
 }
 
 type reservation struct {
-	cpu, memory int64
-	slots       int
-	ports       map[int]bool
+	cpu, memory, disk int64
+	slots             int
+	ports             map[int]bool
 }
 
 // 列表预检和实际分配共享同一份预留规则，包括尚未切换的迁移目标。
@@ -232,6 +247,7 @@ func reservations(workloads []Workload) map[string]reservation {
 		u := usage[w.NodeID]
 		u.cpu += w.resources().CPUMillis
 		u.memory += w.resources().MemoryMiB
+		u.disk += w.Spec.DiskMiB
 		u.slots++
 		if u.ports == nil {
 			u.ports = make(map[int]bool)
@@ -385,6 +401,9 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 			continue
 		}
 		u := usage[n.ID]
+		if spec.BackupLimit > 0 && !n.BackupSupported || spec.DiskMiB > 0 && n.DiskMiB-u.disk < spec.DiskMiB {
+			continue
+		}
 		if n.CPUMillis-u.cpu < spec.CPUMillis || n.MemoryMiB-u.memory < spec.MemoryMiB || n.MaxWorkloads <= u.slots {
 			continue
 		}
@@ -414,7 +433,7 @@ func (s *Service) schedule(tx *bolt.Tx, spec Spec) (Node, []Port, error) {
 		total += int64(m.Weight)
 	}
 	if len(options) == 0 {
-		return Node{}, nil, conflict("no ready node has sufficient CPU, memory, slots and ports")
+		return Node{}, nil, conflict("no ready node has the required capabilities and capacity")
 	}
 	draw, err := rand.Int(rand.Reader, big.NewInt(total))
 	if err != nil {
@@ -507,7 +526,7 @@ func (s *Service) SetState(key, id, state string) (Workload, error) {
 		if e != nil {
 			return e
 		}
-		if e := migrationLocked(tx, id); e != nil {
+		if e := workloadLocked(tx, id); e != nil {
 			return e
 		}
 		if w.DesiredState == "deleted" && state != "deleted" {
@@ -583,6 +602,9 @@ func (s *Service) Report(nodeID, id string, r Report) (Workload, error) {
 			return conflict("observation does not match current desired revision")
 		}
 		// 旧 Agent 会忽略资源目标，缺少实际额度回执时不能确认付费升级。
+		if r.State == "running" && r.DiskMiB != w.Spec.DiskMiB {
+			return conflict("observation does not confirm data volume quota")
+		}
 		if w.Resources != nil && r.State != "error" && r.State != "deleted" && (r.Resources == nil || *r.Resources != *w.Resources) {
 			return conflict("observation does not confirm requested resources")
 		}

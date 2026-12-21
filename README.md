@@ -4,7 +4,7 @@ Go 编写的单活 Docker 控制面，包含 Vue 管理面板。Agent 主动连�
 
 ![控制面与节点关系](docs/images/architecture.svg)
 
-详细边界见 [架构设计](docs/architecture.md)，请求协议见 [API](docs/api.md)，能力差距与后续规划见 [路线图](docs/roadmap.md)。SFE 新购使用 DockerManager，旧付费实例继续按持久化 provider 使用翼龙。普通 named volume 不保证磁盘硬配额；SFE 新购通过 API 提供受限文件管理、游戏控制台和跨节点迁移。迁移归档限 10 GiB、10 万个文件和目录，源卷保留，暂不支持链接或特殊文件。
+详细边界见 [架构设计](docs/architecture.md)，请求协议见 [API](docs/api.md)，能力差距与后续规划见 [路线图](docs/roadmap.md)。SFE 新购使用 DockerManager，旧付费实例继续按持久化 provider 使用翼龙。新实例可按套餐启用停机备份、恢复前回退副本和 ext4 数据卷硬配额。迁移与备份归档均限 10 GiB、10 万个文件和目录，拒绝链接或特殊文件。恢复保留原目录，迁移保留源卷。
 
 ## 编译与验证
 
@@ -55,10 +55,10 @@ manager.example.com {
 
 ## 升级与恢复
 
-SFE 切换顺序为主控 → Agent → SFE API → SFE Web。新调度只选 `ready=true` 且 `resourceReports=true` 的节点；升级 Agent 前，旧节点仍可收敛已有实例，但不接收新购。SFE API 需要配置可信目录、服务密钥和独立 Docker 套餐，详见 Service-Api 仓库的 `docs/SFE-DockerManager.md`。
+SFE 切换顺序为主控 → Agent → SFE API → SFE Web。新调度只选 `ready=true` 且 `resourceReports=true` 的节点。备份套餐还要求 `backupSupported=true`，磁盘套餐要求同一节点有足够的 `diskMiB` 余量。旧节点仍可服务原有实例。启用新套餐后，先迁出有硬配额的实例并处理完在途任务，才能降级到不支持这些能力的版本。SFE 配置见 Service-Api 仓库的 `docs/SFE-DockerManager.md`。
 
 再次运行相同部署命令并改版本号。安装器先验证完整包和 CPU 架构，再停止服务、原子切换 `/opt/dockermanager/current` 并启动；启动失败会尝试回退旧版本。已有配置与数据库原样保留，传入新的 `--public-url` 不会覆盖旧配置；需调整时由管理员编辑 0600 配置并重启服务。
 
-备份前停止服务，再备份数据库与配置并加密保存；不要复制正在写入的 bbolt 文件。容器数据卷在 Agent 主机上，须独立备份。旧版本目录保留在 `/opt/dockermanager/releases`，安装器不自动清理。数据库格式将来升级时必须另行提供迁移，二进制回退不等于数据库降级。
+主控把用户归档写入 `DM_DB` 同级的私有 `backup-data/`。运维备份时先停止服务，再将数据库、归档目录和配置作为同一批次加密保存，恢复时一起还原。不要复制正在写入的 bbolt 文件。用户归档与主控同机，仍需异机副本和独立的节点卷备份。归档与保留卷不会随实例删除自动回收，需监控空间并制定保留策略。旧版本目录保留在 `/opt/dockermanager/releases`，安装器不自动清理。二进制回退不等于数据库降级。
 
 单活控制面禁止同时启动两个实例共享数据库或把 bbolt 放在 NFS。节点离线时保留其资源预留，不自动迁移带本地数据的服务器。

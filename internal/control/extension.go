@@ -201,7 +201,7 @@ func (s *Service) enqueueCommand(r CommandRequest, validateWorkload bool) (Comma
 			return &apiError{429, "control queue is busy; wait before issuing another command"}
 		}
 		if validateWorkload {
-			if err := migrationLocked(tx, r.WorkloadID); err != nil {
+			if err := workloadLocked(tx, r.WorkloadID); err != nil {
 				return err
 			}
 			w, err := get[Workload](tx, "workloads", r.WorkloadID)
