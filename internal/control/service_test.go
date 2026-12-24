@@ -188,20 +188,41 @@ func TestSchedulingPriorityWeightsAndStaleHeartbeat(t *testing.T) {
 	}
 }
 
-func TestCredentialIsolationAndDisable(t *testing.T) {
+func TestClusterSharesCapacityAndKeepsAssignedWorkloads(t *testing.T) {
 	s, _ := fixture(t)
-	n, token := nodeFixture(t, s, 1)
-	id, err := s.AuthNode(token)
-	if err != nil || id != n.ID {
-		t.Fatal("credential must resolve its own node")
-	}
-	if _, err = s.AuthNode("wrong"); statusOf(err) != 401 {
-		t.Fatalf("expected unauthorized, got %v", err)
-	}
-	if _, err = s.EnableNode(n.ID, false); err != nil {
+	first, _ := nodeFixture(t, s, 1)
+	second, _ := nodeFixture(t, s, 1)
+	reserve, _ := nodeFixture(t, s, 1)
+	primary := []Member{{NodeID: first.ID, Priority: 10, Weight: 1}, {NodeID: second.ID, Priority: 10, Weight: 3}}
+	shared, err := s.CreateCluster(Cluster{Name: "shared", Members: primary})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.AuthNode(token); statusOf(err) != 401 {
-		t.Fatalf("expected revoked access, got %v", err)
+	pool, err := s.CreateCluster(Cluster{Name: "pool", Members: append(primary, Member{NodeID: reserve.ID, Priority: 9, Weight: 10000})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := specFixture(first)
+	spec.NodeID, spec.ClusterID = "", pool.ID
+	one, err := s.CreateWorkload("one", spec)
+	if err != nil || (one.NodeID != first.ID && one.NodeID != second.ID) {
+		t.Fatalf("expected a high priority node, got %s, %v", one.NodeID, err)
+	}
+	// 不依赖首次随机结果，另一组只能使用剩余的高优先级节点。
+	other := spec
+	other.ClusterID = shared.ID
+	two, err := s.CreateWorkload("two", other)
+	if err != nil || two.NodeID == one.NodeID || (two.NodeID != first.ID && two.NodeID != second.ID) {
+		t.Fatalf("expected the other shared node, got %s, %v", two.NodeID, err)
+	}
+	three, err := s.CreateWorkload("three", spec)
+	if err != nil || three.NodeID != reserve.ID {
+		t.Fatalf("expected lower priority after both slots filled, got %s, %v", three.NodeID, err)
+	}
+	if _, err := s.CreateWorkload("four", spec); statusOf(err) != 409 {
+		t.Fatalf("expected all groups full, got %v", err)
+	}
+	if again, err := s.CreateWorkload("one", spec); err != nil || again.ID != one.ID || again.NodeID != one.NodeID {
+		t.Fatalf("order retry changed allocation: %+v, %v", again, err)
 	}
 }

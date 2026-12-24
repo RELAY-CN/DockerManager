@@ -9,7 +9,11 @@ def check(page, base_url):
     node = dict(id="one", name="one", enabled=True, publicHost="old.test", lastSeen="0001",
                 portStart=11000, portEnd=12000, freePorts=1001, cpuMillis=1000, memoryMiB=512,
                 maxWorkloads=2, usedCpuMillis=0, usedMemoryMiB=0, usedSlots=0)
+    group = dict(id="pool", name="旧集群", revision=2, members=[dict(nodeId="one", priority=6, weight=2)])
     page.route("**/api/v1/**", lambda route: route.fulfill(json=[]))
+    page.route("**/api/v1/clusters", lambda route: route.fulfill(json=[group]))
+    page.route("**/api/v1/clusters/pool", lambda route: route.fulfill(status=409, json={}))
+    page.route("**/api/v1/nodes/one/rotate-credential", lambda route: route.fulfill(json={"token": "example"}))
     page.route("**/api/v1/nodes", lambda route: route.fulfill(json=[node]) if route.request.method == "GET"
                else route.fulfill(status=503, json={}))
     page.route("**/api/v1/nodes/one", lambda route: route.fulfill(status=503, json={}))
@@ -37,6 +41,31 @@ def check(page, base_url):
     dialog.get_by_role("button", name="创建节点").click()
     expect(dialog.get_by_role("alert")).to_contain_text("凭证丢失")
     page.keyboard.press("Escape")
+    page.get_by_role("button", name="换发凭证").click()
+    with page.expect_request("**/api/v1/nodes/one/rotate-credential") as rotate:
+        dialog.get_by_text("确认操作").click()
+    assert rotate.value.method == "POST"
+    expect(page.get_by_label("新节点凭证").locator("code")).to_have_text("example")
+    expect(page.get_by_text("＋ 新建节点")).to_be_disabled()
+    expect(page.get_by_role("button", name="换发凭证")).to_be_disabled()
+    page.get_by_text("已保存，关闭").click()
+    expect(page.get_by_label("新节点凭证")).not_to_be_visible()
+    expect(page.get_by_text("＋ 新建节点")).to_be_enabled()
+
+    page.get_by_role("navigation").get_by_text("集群", exact=True).click()
+    page.get_by_text("编辑集群", exact=True).click()
+    expect(dialog.get_by_label("one")).to_be_checked()
+    expect(dialog.get_by_label("优先级")).to_have_value("6")
+    expect(dialog.get_by_label("权重")).to_have_value("2")
+    dialog.get_by_label("权重").fill("5")
+    dialog.get_by_label("名称", exact=True).fill("新集群")
+    with page.expect_request("**/api/v1/clusters/pool") as edit:
+        dialog.get_by_text("保存集群").click()
+    assert edit.value.method == "PUT"
+    assert edit.value.post_data_json == dict(
+        name="新集群", members=[dict(nodeId="one", priority=6, weight=5)], expectedRevision=2)
+    expect(dialog.get_by_role("alert")).to_contain_text("其他管理员")
+    page.keyboard.press("Escape")
 
     page.get_by_role("navigation").get_by_text("工作负载", exact=True).click()
     for mode, expected in [("same", dict(samePort=True, containerPort=0)), ("fixed", dict(containerPort=5123))]:
@@ -56,4 +85,4 @@ def check(page, base_url):
 if __name__ == "__main__":
     with sync_playwright() as playwright, playwright.chromium.launch(channel=os.getenv("PLAYWRIGHT_CHANNEL")) as browser:
         check(browser.new_page(), sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:4173")
-        print("节点网络设置、凭证提示与端口映射回归通过")
+        print("节点网络设置、凭证换发、集群编辑冲突与端口映射回归通过")

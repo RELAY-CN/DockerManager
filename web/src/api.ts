@@ -2,9 +2,10 @@ export interface Node {
   id: string; name: string; publicHost: string; cpuMillis: number; memoryMiB: number;
   maxWorkloads: number; usedCpuMillis: number; usedMemoryMiB: number; usedSlots: number;
   portStart: number; portEnd: number; freePorts: number; enabled: boolean; ready: boolean; lastSeen: string;
+  credentialRequired: boolean;
 }
 export interface Member { nodeId: string; priority: number; weight: number }
-export interface Cluster { id: string; name: string; members: Member[] }
+export interface Cluster { id: string; name: string; members: Member[]; revision: number }
 export interface Port { containerPort: number; protocol: string; hostPort: number; samePort?: boolean }
 export interface Spec {
   name: string; image: string; nodeId?: string; clusterId?: string; cpuMillis: number;

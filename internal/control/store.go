@@ -30,6 +30,19 @@ func Open(path string) (*Store, error) {
 				return e
 			}
 		}
+		// 旧凭证按摘要索引，没有节点公钥。升级后禁止沿用旧心跳调度任务。
+		nodes, err := all[Node](tx, "nodes")
+		if err != nil {
+			return err
+		}
+		for _, n := range nodes {
+			if n.Ready && tx.Bucket([]byte("credentials")).Get([]byte(n.ID)) == nil {
+				n.Ready = false
+				if err := put(tx, "nodes", n.ID, n); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {

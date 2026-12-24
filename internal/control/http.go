@@ -54,6 +54,8 @@ const (
 
 type httpAPI struct {
 	service   *Service
+	epoch     string
+	nonces    nonceCache
 	config    HTTPConfig
 	origin    string
 	secure    bool
@@ -90,6 +92,7 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		}
 	}
 	a := &httpAPI{service: s, config: c, origin: u.Scheme + "://" + host, secure: u.Scheme == "https", attempts: map[string]loginAttempt{}, sessions: make(map[string]time.Time)}
+	a.epoch = randomID()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if _, e := s.Clusters(); e != nil {
@@ -124,6 +127,18 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 		}
 		return map[string]any{"node": value, "token": token}, nil
 	})
+	a.route(mux, "POST /api/v1/nodes/{id}/rotate-credential", "admin", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		token, err := s.rotateNodeCredential(r.PathValue("id"))
+		return map[string]string{"token": token}, err
+	})
+	mux.HandleFunc("GET /api/v1/agent/challenge", func(w http.ResponseWriter, r *http.Request) {
+		if !a.nodeTLS(r) {
+			a.respond(w, 403, nil, errNodeTLS)
+			return
+		}
+		w.Header().Set("X-DM-Epoch", a.epoch)
+		a.respond(w, 200, map[string]bool{"ok": true}, nil)
+	})
 	a.route(mux, "PATCH /api/v1/nodes/{id}", "admin", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var body nodePatch
 		if e := decode(w, r, &body); e != nil {
@@ -138,6 +153,20 @@ func Handler(s *Service, c HTTPConfig) (http.Handler, error) {
 			return nil, e
 		}
 		return s.CreateCluster(c)
+	})
+	a.route(mux, "PUT /api/v1/clusters/{id}", "admin", 200, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		var body struct {
+			Name             string   `json:"name"`
+			Members          []Member `json:"members"`
+			ExpectedRevision *uint64  `json:"expectedRevision"`
+		}
+		if e := decode(w, r, &body); e != nil {
+			return nil, e
+		}
+		if body.ExpectedRevision == nil {
+			return nil, invalid("expectedRevision is required")
+		}
+		return s.saveCluster(Cluster{ID: r.PathValue("id"), Name: body.Name, Members: body.Members}, body.ExpectedRevision)
 	})
 	a.route(mux, "GET /api/v1/workloads", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.Workloads("") })
 	a.route(mux, "GET /api/v1/workloads/{id}", "service", 200, func(w http.ResponseWriter, r *http.Request) (any, error) { return s.WorkloadDetail(r.PathValue("id")) })
@@ -341,7 +370,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
 		return &apiError{415, "Content-Type application/json is required"}
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
@@ -474,15 +503,15 @@ func (a *httpAPI) route(mux *http.ServeMux, pattern, role string, success int, f
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("X-Authenticated-Node")
 		r.Header.Del("X-Request-Scope")
-		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if role == "node" {
-			id, e := a.service.AuthNode(token)
+			id, e := a.authenticateNode(w, r)
 			if e != nil {
 				a.respond(w, statusOf(e), nil, e)
 				return
 			}
 			r.Header.Set("X-Authenticated-Node", id)
 		} else {
+			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			admin := tokenEquals(token, a.config.AdminToken)
 			service := role == "service" && tokenEquals(token, a.config.ServiceToken)
 			r.Header.Set("X-Request-Scope", "admin")

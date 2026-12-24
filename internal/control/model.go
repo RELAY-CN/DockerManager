@@ -44,8 +44,9 @@ type Node struct {
 // NodeCapacity 在节点列表中展示实时端口余量，包括端口用尽时的零值。
 type NodeCapacity struct {
 	Node
-	FreePorts         int  `json:"freePorts"`
-	SamePortSupported bool `json:"samePortSupported"`
+	FreePorts          int  `json:"freePorts"`
+	SamePortSupported  bool `json:"samePortSupported"`
+	CredentialRequired bool `json:"credentialRequired"`
 }
 
 // Member 定义集群内的优先级与同优先级的正权重。
@@ -57,9 +58,10 @@ type Member struct {
 
 // Cluster 是逻辑调度池，同一节点可以属于多个池。
 type Cluster struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Members []Member `json:"members"`
+	ID       string   `json:"id"`
+	Revision uint64   `json:"revision"`
+	Name     string   `json:"name"`
+	Members  []Member `json:"members"`
 }
 
 // Port 分别描述容器端口和控制面分配的主机端口。

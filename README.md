@@ -51,11 +51,20 @@ manager.example.com {
 }
 ```
 
-浏览器从 `/` 访问面板；API 固定在 `/api/v1/*`。部署后验证 `/healthz`、登录和页面静态资源。环境配置可调整 `DM_LISTEN`、`DM_DB`、`DM_WEB_DIR`；放在反向代理后时把代理网段写入 `DM_TRUSTED_PROXIES`（逗号分隔 CIDR），登录限流才按真实客户端地址计数，否则所有请求共用代理地址的计数。`DM_LISTEN` 不是 loopback 时必须配置 `DM_TLS_CERT_FILE` 与 `DM_TLS_KEY_FILE`（TLS 1.2+），否则拒绝启动；仅当可信内网反代终结 TLS 时可设置 `DM_ALLOW_PLAINTEXT_LISTEN=true`。默认数据文件为 `/var/lib/dockermanager/control.db`。
+使用上述同机反代时，在 `/etc/dockermanager/config.env` 设置 `DM_PUBLIC_URL=https://manager.example.com` 和 `DM_TRUSTED_PROXIES=127.0.0.1/32` 后重启主控。若反代从 IPv6 回环连接，改用 `::1/128`。代理必须根据实际 TLS 连接覆盖 `X-Forwarded-Proto`，保留原始路径、查询和签名头，禁止缓存 `/api/v1/agent/*`。只信任实际使用的代理地址，该配置也影响登录限流的来源判断。
+
+跨机器直接配置 `DM_TLS_CERT_FILE` 与 `DM_TLS_KEY_FILE`（TLS 1.2+），Agent 需要信任签发 CA 并校验证书主机名。非回环监听默认要求 TLS，`DM_ALLOW_PLAINTEXT_LISTEN=true` 也不能放行跨机明文 Agent 请求。部署后核对 `/healthz`、面板登录、静态资源和 HTTPS `/api/v1/agent/challenge` 返回的 `X-DM-Epoch`。默认数据库为 `/var/lib/dockermanager/control.db`。
+
+在「集群」创建或编辑调度池，为每个成员设置优先级和正权重。SFE 目录使用 `clusterId` 选组。主控先排除不符合资源、能力、端口和心跳要求的节点，再从最高可用优先级内按权重随机抽取。调整成员只影响后续分配，已有实例仍在原节点。
 
 ## 升级与恢复
 
-SFE 切换顺序为主控 → Agent → SFE API → SFE Web。新调度只选 `ready=true` 且 `resourceReports=true` 的节点。备份套餐还要求 `backupSupported=true`，磁盘套餐要求同一节点有足够的 `diskMiB` 余量。旧节点仍可服务原有实例。启用新套餐后，先迁出有硬配额的实例并处理完在途任务，才能降级到不支持这些能力的版本。SFE 配置见 Service-Api 仓库的 `docs/SFE-DockerManager.md`。
+**节点签名协议 DM2 需要主控与 Agent 配套升级。** 旧节点 Bearer 凭证失效，已有游戏容器可继续运行，直至升级完成前无法通过主控操作。
+
+1. 暂停新购并完成在途操作，核对备份、HTTPS 和双方时间同步（允许偏差 ±30 秒）。
+2. 升级主控。在「节点」为每个旧节点换发凭证，安全保存仅展示一次的私钥。保留节点 ID、Docker Engine 和原卷。
+3. 逐节点更新 Agent 配置中的 `DM_MANAGER_URL` 和 `DM_NODE_TOKEN`，升级并启动新版 Agent。确认新心跳、`ready=true` 和 `resourceReports=true`。备份套餐还要求 `backupSupported=true`，磁盘套餐要求同一节点有足够的 `diskMiB` 余量。
+4. 核对 SFE API 和 SFE Web 后恢复新购。服务凭证保持不变，SFE 配置见 Service-Api 仓库的 `docs/SFE-DockerManager.md`。降级前先迁出依赖新能力的实例，核对数据与凭证兼容性，避免单端降级导致节点失联。
 
 再次运行相同部署命令并改版本号。安装器先验证完整包和 CPU 架构，再停止服务、原子切换 `/opt/dockermanager/current` 并启动；启动失败会尝试回退旧版本。已有配置与数据库原样保留，传入新的 `--public-url` 不会覆盖旧配置；需调整时由管理员编辑 0600 配置并重启服务。
 

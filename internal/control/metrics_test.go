@@ -31,9 +31,13 @@ func TestMetricsHeartbeatAndReservation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(method, "/api/v1/"+path, bytes.NewReader(data))
+		req := httptest.NewRequest(method, "https://panel.example/api/v1/"+path, bytes.NewReader(data))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+credential)
+		if strings.HasPrefix(path, "agent/") {
+			signNodeTest(t, h, req, credential, data, s.now())
+		} else {
+			req.Header.Set("Authorization", "Bearer "+credential)
+		}
 		resp := httptest.NewRecorder()
 		h.ServeHTTP(resp, req)
 		if resp.Code != want {

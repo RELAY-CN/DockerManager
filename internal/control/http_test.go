@@ -20,10 +20,12 @@ func TestHTTPAuthenticationAndLifecycle(t *testing.T) {
 	}
 	request := func(method, path, token string, body any) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(body)
-		r := httptest.NewRequest(method, path, bytes.NewReader(b))
+		r := httptest.NewRequest(method, "https://panel.example"+path, bytes.NewReader(b))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Idempotency-Key", "http-order")
-		if token != "" {
+		if strings.HasPrefix(path, "/api/v1/agent/") {
+			signNodeTest(t, h, r, token, b, s.now())
+		} else if token != "" {
 			r.Header.Set("Authorization", "Bearer "+token)
 		}
 		w := httptest.NewRecorder()

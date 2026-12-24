@@ -8,9 +8,9 @@
 | --- | --- |
 | 管理员 `DM_ADMIN_TOKEN` | 节点、集群、工作负载管理 |
 | 服务 `DM_SERVICE_TOKEN` | 读取节点/集群、创建/查询/操作工作负载 |
-| 节点 token | 仅 `/agent/*`，且只能领取和报告分配给该节点的工作负载 |
+| 节点 DM2 签名 | 仅 `/agent/*`，只能领取和报告分配给该节点的工作负载 |
 
-服务和 Agent 使用 `Authorization: Bearer <凭证>`。管理员浏览器通过 `POST /session` 提交 `{"token":"<管理员凭证>"}`，成功后取得最长 8 小时有效的 HttpOnly、SameSite=Strict cookie，HTTPS 时设置 Secure。浏览器登录和修改请求的 `Origin` 必须匹配 `DM_PUBLIC_URL`。`DELETE /session` 立即撤销当前会话，其他设备可继续使用。单活主控在内存中保存最多 1024 个有效会话，满额时新登录返回 429。主控重启或升级后，浏览器需重新登录。
+服务使用 `Authorization: Bearer <凭证>`。管理员浏览器通过 `POST /session` 提交 `{"token":"<管理员凭证>"}`，成功后取得最长 8 小时有效的 HttpOnly、SameSite=Strict cookie，HTTPS 时设置 Secure。浏览器登录和修改请求的 `Origin` 必须匹配 `DM_PUBLIC_URL`。`DELETE /session` 立即撤销当前会话，其他设备可继续使用。单活主控在内存中保存最多 1024 个有效会话，满额时新登录返回 429。主控重启或升级后，浏览器需重新登录。
 
 ## 节点与集群
 
@@ -19,8 +19,10 @@
 | `GET /nodes` | 节点数组，包括容量、资源预留、剩余宿主端口数 `freePorts`、`enabled`、`ready`、`resourceReports`、`migrationSupported`、`powerActions`、`lastSeen` |
 | `POST /nodes` | 管理员创建，返回 `{"node":{...},"token":"..."}`，token 仅本次可见 |
 | `PATCH /nodes/{id}` | 管理员可更新 `enabled`、`publicHost`、`portStart`、`portEnd` 中的一个或多个字段 |
-| `GET /clusters` | 集群数组 |
-| `POST /clusters` | 管理员提交名称与成员数组，返回集群 |
+| `POST /nodes/{id}/rotate-credential` | 仅管理员，无请求体。返回一次性展示的 `{"token":"..."}`，旧凭证失效，节点重新就绪前暂停新调度 |
+| `GET /clusters` | 返回集群数组，含 `revision`。历史集群初始为 0 |
+| `POST /clusters` | 管理员提交名称与成员数组，返回集群，初始 `revision` 为 1 |
+| `PUT /clusters/{id}` | 仅管理员，提交 `name`、完整 `members` 和 `expectedRevision`。成功返回修订号加一的集群，版本冲突返回 409 |
 
 创建节点示例：
 
@@ -38,7 +40,9 @@
 {"name":"games-cn","members":[{"nodeId":"<节点ID>","priority":10,"weight":2},{"nodeId":"<另一节点ID>","priority":10,"weight":1}]}
 ```
 
-调度先选有容量的最高优先级，同级按正权重随机分配；节点跨集群共享物理资源额度。节点禁用、未注册、Docker 未就绪、不支持资源回执或心跳超过 45 秒不接受新调度。
+集群包含 1–100 个不重复的节点，`priority` 范围为 -1000 到 1000，`weight` 范围为 1 到 10000。调度先选可容纳实例的最高优先级，同级按正权重随机分配。上例两个节点都可用时，第一个节点每次获选概率为 2/3。节点跨集群共享物理资源额度。节点禁用、未注册、Docker 未就绪、不支持资源回执或心跳超过 45 秒不接受新调度。
+
+编辑时使用读取到的 `revision` 作为 `expectedRevision`。冲突后重新读取并确认成员，避免覆盖其他管理员的修改。已分配实例及原幂等键重试保留原节点。新请求以 `clusterId` 指定调度池。
 
 列表与调度共用资源预留规则，包含未确认删除的实例和切换前的迁移目标。`freePorts` 为 0 表示端口已用尽，旧主控省略该字段时余量未知。节点 `diskMiB` 是可售总额度，`usedDiskMiB` 是已预留额度，实际字节用量需在主机监测。单台节点须同时满足 CPU、内存、实例槽位、端口、磁盘和备份能力要求，最终以创建事务为准。
 
@@ -113,7 +117,23 @@ file 的 payload 是 JSON：`operation` 为 list/read/write/mkdir/rename/delete�
 
 ## Agent 协议
 
-Agent 主动连接主控，使用节点 token。路径固定为 `/api/v1/agent/*`，下载包地址前缀与此路径无关。
+Agent 主动连接 `https://<主控>/api/v1/agent/*`，校验主控证书并拒绝重定向。仅支持直接 TLS，或在 HTTPS 公共地址下由显式受信的同机回环代理终止 TLS 并覆盖唯一的 `X-Forwarded-Proto: https`。代理必须保留签名字段和原始 URI，禁用缓存。旧节点在列表中显示 `credentialRequired=true`，需在原节点换发凭证并升级 Agent。
+
+`DM_NODE_TOKEN` 格式为 `dm2_<32位节点ID>_<64位十六进制私钥种子>`。主控保存 Ed25519 公钥。Agent 在本地使用私钥签名，请求中不传私钥。首次通过 HTTPS `GET /agent/challenge` 读取公开响应头 `X-DM-Epoch`，每次主控启动随机生成 128 位新值。
+
+其他 Agent 请求使用 `Authorization: DM2 <nodeId>:<epoch>:<unixSeconds>:<nonce>:<signature>`。nonce 每次请求独立随机生成 128 位。epoch、nonce、签名和摘要均用小写十六进制。用 Ed25519 签署以下七行，按 LF 连接，末尾无 LF，缺失的头保留空行，空请求体使用空字节序列的摘要。
+
+```text
+DM2 <nodeId>:<epoch>:<unixSeconds>:<nonce>
+<HTTP 方法>
+<原始路径及查询串>
+<Content-Type>
+<X-DM-Backups>
+<X-DM-Disk-MiB>
+<SHA-256(实际请求体)>
+```
+
+双方保持时间同步，允许偏差 ±30 秒。主控验签后按节点原子登记 nonce，在接收后 60 秒内含边界只接受一次。每节点最多保留 32768 条有效记录，满时返回 429。签名不合法、过期或重复返回 401，未加密返回 403，请求体超过 1 MiB 返回 413。仅当 401 指明新的 `X-DM-Epoch` 时，Agent 才以新 nonce 重新签名并补发一次。成功响应必须回显唯一的 `X-DM-Nonce`，Agent 核对后才采用结果。跨请求的业务重试仍沿用实例修订和任务幂等规则。
 
 注册和每次心跳使用可选请求头 `X-DM-Backups: 1` 和 `X-DM-Disk-MiB: <可售MiB>` 宣告能力，缺失时重置相应能力。代理转发须保留这两个头。带配额实例的 `running` 回执还须在顶层返回经节点核实的 `diskMiB`，缺失或与规格不符返回 409。
 
@@ -145,7 +165,7 @@ Engine 与节点身份绑定；换 Engine 不得复用节点身份重建本地�
 
 ### 可选实例统计
 
-注册及心跳响应的 `metricsSupported=true` 表示主控支持统计。Agent 收到该标记后可在后续心跳提交最多 1000 个样本。注册请求不带样本。旧 Agent 可继续发送原心跳。
+注册及心跳响应的 `metricsSupported=true` 表示主控支持统计。Agent 收到该标记后可在后续心跳提交最多 1000 个样本。注册请求不带样本。心跳可以省略统计，仍须使用 DM2 签名。
 
 ```json
 {"ready":true,"resourceReports":true,"migrationSupported":true,"powerActions":true,"metrics":[{"workloadId":"0123456789abcdef0123456789abcdef","revision":3,"cpuPercent":125.5,"memoryBytes":67108864,"networkRxBytes":0,"networkTxBytes":4096}]}

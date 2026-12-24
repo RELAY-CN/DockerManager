@@ -46,12 +46,11 @@ func (s *Service) CreateNode(n Node) (Node, string, error) {
 	n.UsedCPU = 0
 	n.UsedMemory = 0
 	n.UsedSlots = 0
-	token := randomID() + randomID()
+	var token string
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
-		if e := put(tx, "nodes", n.ID, n); e != nil {
-			return e
-		}
-		return put(tx, "credentials", digest(token), n.ID)
+		var err error
+		token, err = issueNodeCredential(tx, n)
+		return err
 	})
 	return n, token, err
 }
@@ -99,24 +98,6 @@ func (s *Service) register(id, engineID string, ready, resourceReports, migratio
 		return put(tx, "nodes", id, n)
 	})
 	return n, err
-}
-
-// AuthNode 根据独立节点凭证解析身份，禁用节点的凭证立即失效。
-func (s *Service) AuthNode(token string) (string, error) {
-	var id string
-	err := s.store.db.View(func(tx *bolt.Tx) error {
-		value, e := get[string](tx, "credentials", digest(token))
-		if e != nil {
-			return &apiError{401, "invalid node credential"}
-		}
-		n, e := get[Node](tx, "nodes", value)
-		if e != nil || !n.Enabled {
-			return &apiError{401, "node is disabled or unknown"}
-		}
-		id = n.ID
-		return nil
-	})
-	return id, err
 }
 
 // Heartbeat 使用主控接收时间更新节点状态，避免信任节点时钟。
@@ -291,7 +272,8 @@ func (s *Service) Nodes() ([]NodeCapacity, error) {
 			u := usage[n.ID]
 			n.UsedCPU, n.UsedMemory, n.UsedSlots = u.cpu, u.memory, u.slots
 			n.UsedDisk = u.disk
-			nodes = append(nodes, NodeCapacity{Node: n, FreePorts: n.PortEnd - n.PortStart + 1 - len(u.ports), SamePortSupported: true})
+			nodes = append(nodes, NodeCapacity{Node: n, FreePorts: n.PortEnd - n.PortStart + 1 - len(u.ports),
+				SamePortSupported: true, CredentialRequired: tx.Bucket([]byte("credentials")).Get([]byte(n.ID)) == nil})
 		}
 		return nil
 	})
@@ -329,11 +311,28 @@ func reservations(workloads []Workload) map[string]reservation {
 
 // CreateCluster 验证成员引用、正权重与唯一性后创建调度池。
 func (s *Service) CreateCluster(c Cluster) (Cluster, error) {
-	if strings.TrimSpace(c.Name) == "" || len(c.Name) > 100 || len(c.Members) == 0 || len(c.Members) > 100 {
+	c.ID = randomID()
+	return s.saveCluster(c, nil)
+}
+
+func (s *Service) saveCluster(c Cluster, expected *uint64) (Cluster, error) {
+	c.Name = strings.TrimSpace(c.Name)
+	if c.Name == "" || len(c.Name) > 100 || len(c.Members) == 0 || len(c.Members) > 100 {
 		return Cluster{}, invalid("cluster requires a name and 1..100 members")
 	}
-	c.ID = randomID()
+	c.Revision = 1
 	err := s.store.db.Update(func(tx *bolt.Tx) error {
+		// 旧组的初始版本是 0。比较和保存共用调度的写事务，不改动已分配的实例。
+		if expected != nil {
+			current, err := get[Cluster](tx, "clusters", c.ID)
+			if err != nil {
+				return err
+			}
+			if current.Revision != *expected {
+				return conflict("cluster changed; reload before editing")
+			}
+			c.Revision = current.Revision + 1
+		}
 		seen := map[string]bool{}
 		for _, m := range c.Members {
 			if seen[m.NodeID] || m.Weight < 1 || m.Weight > 10000 || m.Priority < -1000 || m.Priority > 1000 {
