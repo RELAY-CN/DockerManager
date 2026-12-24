@@ -266,6 +266,14 @@ func (s *Service) finishBackup(id, node string, r backupReceipt) (backup, error)
 		return backup{}, err
 	}
 	if b.State != r.State || b.State != "SAVING" && b.State != "RESTORING" {
+		// 丢失响应后的重试只确认已落盘结果，恢复回执必须匹配目标卷摘要。
+		if r.Error == "" {
+			if b.State == "COMPLETED" && (b.Action == "create" && r.State == "SAVING" && b.Size == r.Size && b.SHA256 == r.SHA256 ||
+				b.Action == "restore" && r.State == "RESTORING" && b.TargetSize == r.Size && b.TargetSHA256 == r.SHA256) ||
+				b.State == "RESTORING" && b.Action == "restore" && r.State == "SAVING" && b.Size == r.Size && b.SHA256 == r.SHA256 {
+				return b, nil
+			}
+		}
 		return backup{}, conflict("backup phase changed")
 	}
 	switch {

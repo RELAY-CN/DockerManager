@@ -2,8 +2,11 @@ package control
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -68,6 +71,9 @@ func TestBackupLifecycle(t *testing.T) {
 	if b, e := s.finishBackup(a.ID, n.ID, done); e != nil || b.State != "COMPLETED" {
 		t.Fatal(b, e)
 	}
+	if b, e := s.finishBackup(a.ID, n.ID, done); e != nil || b.State != "COMPLETED" {
+		t.Fatalf("idempotent completion failed: %+v %v", b, e)
+	}
 	r.RequestID = "full"
 	if _, e := s.startBackup(w.ID, r); e == nil {
 		t.Fatal("exceeded plan")
@@ -86,6 +92,9 @@ func TestBackupLifecycle(t *testing.T) {
 	}
 	if b, e = s.finishBackup(b.ID, n.ID, done); e != nil || b.State != "RESTORING" {
 		t.Fatal(b, e)
+	}
+	if replay, e := s.finishBackup(b.ID, n.ID, done); e != nil || replay.State != "RESTORING" {
+		t.Fatalf("restore staging replay failed: %+v %v", replay, e)
 	}
 	if _, e = s.finishBackup(b.ID, n.ID, backupReceipt{State: "SAVING", Error: "archive_failed"}); e == nil {
 		t.Fatal("late failure released lock")
@@ -151,5 +160,137 @@ func TestBackupLifecycle(t *testing.T) {
 	}
 	if _, e := s.SetState("start", w.ID, "running"); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestBackupCompletionReplayHTTP(t *testing.T) {
+	for _, action := range []string{"create", "restore"} {
+		t.Run(action, func(t *testing.T) {
+			s, path := fixture(t)
+			n, token := nodeFixture(t, s, 2)
+			_, otherToken := nodeFixture(t, s, 1)
+			if _, err := s.heartbeat(n.ID, true, true, true, true, storageCapabilities{backups: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			spec := specFixture(n)
+			spec.BackupLimit = 3
+			w, err := s.CreateWorkload("replay", spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err = s.SetState("stop", w.ID, "stopped")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.Report(n.ID, w.ID, Report{Revision: w.Revision, State: "stopped"}); err != nil {
+				t.Fatal(err)
+			}
+			b, err := s.startBackup(w.ID, backupRequest{Action: "create", RequestID: "source", Revision: w.Revision})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.Repeat([]byte("x"), 1024)
+			if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: data}); err != nil {
+				t.Fatal(err)
+			}
+			receipt := backupReceipt{State: "SAVING", Size: int64(len(data)), SHA256: digest(string(data))}
+			b, err = s.finishBackup(b.ID, n.ID, receipt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "restore" {
+				b, err = s.startBackup(w.ID, backupRequest{Action: "restore", BackupID: b.ID, RequestID: "restore", Revision: w.Revision})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rollback := bytes.Repeat([]byte("y"), 2048)
+				if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: rollback}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = s.finishBackup(b.ID, n.ID, backupReceipt{State: "SAVING", Size: int64(len(rollback)), SHA256: digest(string(rollback))}); err != nil {
+					t.Fatal(err)
+				}
+				receipt.State = "RESTORING"
+				b, err = s.finishBackup(b.ID, n.ID, receipt)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = s.store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			s = NewService(store)
+			h, err := Handler(s, HTTPConfig{AdminToken: strings.Repeat("a", 32), ServiceToken: strings.Repeat("s", 32), PublicURL: "http://localhost:8080"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			post := func(value backupReceipt, credential string) *httptest.ResponseRecorder {
+				t.Helper()
+				body, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest("POST", "https://panel.example/api/v1/agent/backups/"+b.ID+"/complete", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				signNodeTest(t, h, req, credential, body, s.now())
+				response := httptest.NewRecorder()
+				h.ServeHTTP(response, req)
+				return response
+			}
+			// 新任务的锁不能被旧完成回执释放，旧回执也不能重新写入归档。
+			next, err := s.startBackup(w.ID, backupRequest{Action: "create", RequestID: "next", Revision: w.Revision})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				response := post(receipt, token)
+				if response.Code != 200 {
+					t.Fatalf("completion replay: %d %s", response.Code, response.Body.String())
+				}
+				var actual backup
+				if err := json.Unmarshal(response.Body.Bytes(), &actual); err != nil || actual != b {
+					t.Fatalf("persisted result changed: %+v %v", actual, err)
+				}
+			}
+			for _, field := range []string{"state", "size", "hash", "error", "rollback"} {
+				bad := receipt
+				switch field {
+				case "state":
+					bad.State = "COMPLETED"
+				case "size":
+					bad.Size++
+				case "hash":
+					bad.SHA256 = strings.Repeat("0", 64)
+				case "error":
+					bad.Error = "restore_failed"
+				case "rollback":
+					if action != "restore" {
+						continue
+					}
+					bad.State, bad.Size, bad.SHA256 = "SAVING", b.Size, b.SHA256
+				}
+				if response := post(bad, token); response.Code != 409 {
+					t.Fatalf("accepted %s replay: %d %s", field, response.Code, response.Body.String())
+				}
+			}
+			if response := post(receipt, otherToken); response.Code != 404 {
+				t.Fatalf("other node replay: %d", response.Code)
+			}
+			active, err := s.backupAssignments(n.ID)
+			if err != nil || len(active) != 1 || active[0].ID != next.ID {
+				t.Fatalf("new assignment changed: %+v %v", active, err)
+			}
+			if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: data}); statusOf(err) != 409 {
+				t.Fatalf("completed archive reopened: %v", err)
+			}
+			if err = verifyArchiveFile(s.backupArchive(b.ID), b.Size, b.SHA256); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
