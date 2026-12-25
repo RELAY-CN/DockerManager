@@ -3,6 +3,7 @@ package control
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -164,7 +165,7 @@ func TestBackupLifecycle(t *testing.T) {
 }
 
 func TestBackupCompletionReplayHTTP(t *testing.T) {
-	for _, action := range []string{"create", "restore"} {
+	for _, action := range []string{"create", "restore_staging", "restore"} {
 		t.Run(action, func(t *testing.T) {
 			s, path := fixture(t)
 			n, token := nodeFixture(t, s, 2)
@@ -198,7 +199,7 @@ func TestBackupCompletionReplayHTTP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if action == "restore" {
+			if action != "create" {
 				b, err = s.startBackup(w.ID, backupRequest{Action: "restore", BackupID: b.ID, RequestID: "restore", Revision: w.Revision})
 				if err != nil {
 					t.Fatal(err)
@@ -207,15 +208,37 @@ func TestBackupCompletionReplayHTTP(t *testing.T) {
 				if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: rollback}); err != nil {
 					t.Fatal(err)
 				}
-				if _, err = s.finishBackup(b.ID, n.ID, backupReceipt{State: "SAVING", Size: int64(len(rollback)), SHA256: digest(string(rollback))}); err != nil {
+				staged := backupReceipt{State: "SAVING", Size: int64(len(rollback)), SHA256: digest(string(rollback))}
+				if b, err = s.finishBackup(b.ID, n.ID, staged); err != nil {
 					t.Fatal(err)
 				}
-				receipt.State = "RESTORING"
-				b, err = s.finishBackup(b.ID, n.ID, receipt)
+				if action == "restore_staging" {
+					receipt = staged
+				} else {
+					receipt.State = "RESTORING"
+					b, err = s.finishBackup(b.ID, n.ID, receipt)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			cfg := HTTPConfig{AdminToken: strings.Repeat("a", 32), ServiceToken: strings.Repeat("s", 32), PublicURL: "https://panel.example"}
+			h, err := Handler(s, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := func(value backupReceipt, credential string) *http.Request {
+				t.Helper()
+				body, err := json.Marshal(value)
 				if err != nil {
 					t.Fatal(err)
 				}
+				req := httptest.NewRequest("POST", "https://panel.example/api/v1/agent/backups/"+b.ID+"/complete", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				signNodeTest(t, h, req, credential, body, s.now())
+				return req
 			}
+			oldEpoch := request(receipt, token)
 			if err = s.store.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -225,27 +248,39 @@ func TestBackupCompletionReplayHTTP(t *testing.T) {
 			}
 			defer store.Close()
 			s = NewService(store)
-			h, err := Handler(s, HTTPConfig{AdminToken: strings.Repeat("a", 32), ServiceToken: strings.Repeat("s", 32), PublicURL: "http://localhost:8080"})
+			h, err = Handler(s, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			post := func(value backupReceipt, credential string) *httptest.ResponseRecorder {
 				t.Helper()
-				body, err := json.Marshal(value)
+				return serveNode(h, request(value, credential))
+			}
+			if response := serveNode(h, oldEpoch); response.Code != 401 || response.Header().Get("X-DM-Epoch") == "" {
+				t.Fatalf("old process signature accepted: %d", response.Code)
+			}
+			// 业务幂等不放宽签名防重放。每次合法重试必须使用新的 nonce。
+			accepted := request(receipt, token)
+			replayed := request(receipt, token)
+			replayed.Header = accepted.Header.Clone()
+			if response := serveNode(h, accepted); response.Code != 200 {
+				t.Fatalf("fresh receipt rejected: %d %s", response.Code, response.Body.String())
+			}
+			if response := serveNode(h, replayed); response.Code != 401 {
+				t.Fatalf("signature reused: %d", response.Code)
+			}
+			tampered := request(receipt, token)
+			tampered.Body = http.NoBody
+			if response := serveNode(h, tampered); response.Code != 401 {
+				t.Fatalf("unsigned receipt body accepted: %d", response.Code)
+			}
+			// 中间回执保留原锁，最终回执不能释放新任务的锁，均不能重新打开归档。
+			next := b
+			if action != "restore_staging" {
+				next, err = s.startBackup(w.ID, backupRequest{Action: "create", RequestID: "next", Revision: w.Revision})
 				if err != nil {
 					t.Fatal(err)
 				}
-				req := httptest.NewRequest("POST", "https://panel.example/api/v1/agent/backups/"+b.ID+"/complete", bytes.NewReader(body))
-				req.Header.Set("Content-Type", "application/json")
-				signNodeTest(t, h, req, credential, body, s.now())
-				response := httptest.NewRecorder()
-				h.ServeHTTP(response, req)
-				return response
-			}
-			// 新任务的锁不能被旧完成回执释放，旧回执也不能重新写入归档。
-			next, err := s.startBackup(w.ID, backupRequest{Action: "create", RequestID: "next", Revision: w.Revision})
-			if err != nil {
-				t.Fatal(err)
 			}
 			for range 2 {
 				response := post(receipt, token)
@@ -285,11 +320,26 @@ func TestBackupCompletionReplayHTTP(t *testing.T) {
 			if err != nil || len(active) != 1 || active[0].ID != next.ID {
 				t.Fatalf("new assignment changed: %+v %v", active, err)
 			}
+			if _, err := s.SetState("start-after-replay", w.ID, "running"); statusOf(err) != 409 {
+				t.Fatalf("replay released workload lock: %v", err)
+			}
 			if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: data}); statusOf(err) != 409 {
 				t.Fatalf("completed archive reopened: %v", err)
 			}
 			if err = verifyArchiveFile(s.backupArchive(b.ID), b.Size, b.SHA256); err != nil {
 				t.Fatal(err)
+			}
+			if action == "restore_staging" {
+				if chunk, err := s.getBackupChunk(b.ID, n.ID, 0); err != nil || !bytes.Equal(data, chunk.Data) {
+					t.Fatalf("restore source changed: %+v %v", chunk, err)
+				}
+				finished := backupReceipt{State: "RESTORING", Size: b.TargetSize, SHA256: b.TargetSHA256}
+				if response := post(finished, token); response.Code != 200 {
+					t.Fatalf("restore could not finish after staging replay: %d %s", response.Code, response.Body.String())
+				}
+				if active, err := s.backupAssignments(n.ID); err != nil || len(active) != 0 {
+					t.Fatalf("finished restore remained locked: %+v %v", active, err)
+				}
 			}
 		})
 	}
