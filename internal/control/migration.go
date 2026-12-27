@@ -417,17 +417,33 @@ func (s *Service) CompleteMigrationStep(id, nodeID string, size int64, checksum 
 }
 
 func verifyArchiveFile(name string, size int64, checksum string) error {
-	f, err := os.Open(name)
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
-	hash := sha256.New()
-	n, err := io.Copy(hash, io.LimitReader(f, maxMigrationBytes+1))
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
+	info, err := f.Stat()
+	if err != nil {
+		return errors.Join(err, f.Close())
 	}
-	if n != size || hex.EncodeToString(hash.Sum(nil)) != checksum {
-		return conflict("archive checksum mismatch")
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(f, size))
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if info.Size() < size || n != size || hex.EncodeToString(hash.Sum(nil)) != checksum {
+		return errors.Join(conflict("archive checksum mismatch"), f.Close())
+	}
+	if info.Size() > size {
+		// 仅在节点回执摘要匹配后截去重试残留，避免保留旧归档尾部。
+		if err = f.Truncate(size); err != nil {
+			return errors.Join(err, f.Close())
+		}
+		if err = f.Sync(); err != nil {
+			return errors.Join(err, f.Close())
+		}
+	}
+	if err = f.Close(); err != nil {
+		return err
 	}
 	// 先持久化目录项再提交可恢复的记录，避免断电后指向丢失的文件。
 	if runtime.GOOS != "windows" {

@@ -109,7 +109,7 @@ file 的 payload 是 JSON：`operation` 为 list/read/write/mkdir/rename/delete�
 | --- | --- |
 | `GET /workloads/{id}/backups` | 该实例记录，按创建时间倒序 |
 | `POST /workloads/{id}/backups` | 提交 `{"action":"create","requestId":"<唯一请求号>","revision":2}`。恢复用 `"action":"restore"` 并增加 `"backupId":"<同实例的32位小写十六进制ID>"`。202 返回任务 |
-| `DELETE /workloads/{id}/backups/{backupId}` | 删除记录及主控归档，成功返回 `{"ok":true}`，保留请求号防止重复执行 |
+| `DELETE /workloads/{id}/backups/{backupId}` | 删除记录和主控归档。删除成功或记录已不存在时返回 `{"ok":true}`。记录属于其他实例时返回 404。创建和恢复的幂等键仍会保留。 |
 
 同一实例重试时保留原 `requestId` 和请求内容。创建从 `SAVING` 到 `COMPLETED`，恢复在两者之间进入 `RESTORING`。通过列表按任务 `id` 跟踪，失败读 `FAILED` 和 `error`。恢复任务的 `size` 与 `sha256` 描述切换前保存的回退副本，`targetSize` 和 `targetSha256` 描述恢复目标。恢复失败后，已封存的回退副本（`size > 0`）仍可选作恢复源。恢复后仍停机，核对存档再启动。
 
@@ -183,7 +183,7 @@ CPU 单核为 100%，内存为工作集字节数，网络为容器各接口累�
 
 - 400：参数、JSON 或幂等键不合法；415：不是 `application/json`。
 - 401/403：凭证、会话或浏览器来源不合法。
-- 404：资源不存在；409：容量不足、身份/状态/幂等冲突。
+- 404 表示资源不存在或不可见。备份删除对不存在的记录返回成功。409 表示容量不足或身份、状态、幂等冲突。
 - 422：资源升级已持久拒绝，同键迟到请求不会执行。
 - 429：登录频率过高；500/503：控制面或存储错误。
 

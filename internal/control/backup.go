@@ -329,9 +329,12 @@ func (s *Service) finishBackup(id, node string, r backupReceipt) (backup, error)
 func (s *Service) deleteBackup(workload, id string) error {
 	unlock := lockArchive(id)
 	defer unlock()
-	// 与选取恢复源的事务串行。只做一次 unlink，失败保留可重试记录，请求键永久防重放。
+	// 与选取恢复源的事务串行。重复删除视为成功，unlink 失败时保留记录供重试。
 	return s.store.db.Update(func(tx *bolt.Tx) error {
 		b, e := get[backup](tx, "backups", id)
+		if errors.Is(e, errNotFound) {
+			return nil
+		}
 		if e != nil {
 			return e
 		}

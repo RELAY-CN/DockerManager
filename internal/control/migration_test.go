@@ -131,6 +131,34 @@ func TestMigrationResumesPartiallyWrittenChunk(t *testing.T) {
 	}
 }
 
+func TestMigrationShorterRetryRequiresMatchingDigest(t *testing.T) {
+	s, m := exportingMigration(t)
+	old := bytes.Repeat([]byte("x"), 2048)
+	retry := old[:1024]
+	for _, data := range [][]byte{old, retry} {
+		if err := s.PutMigrationChunk(m.ID, m.SourceNodeID, MigrationChunk{Data: data}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	size := int64(len(retry))
+	if _, err := s.CompleteMigrationStep(m.ID, m.SourceNodeID, size, digest(string(old))); statusOf(err) != 409 {
+		t.Fatalf("mismatched digest should reject completion: %v", err)
+	}
+	if stored, err := os.ReadFile(s.migrationArchive(m.ID)); err != nil || !bytes.Equal(stored, old) {
+		t.Fatalf("rejected receipt changed archive: size=%d err=%v", len(stored), err)
+	}
+	if _, err := s.CompleteMigrationStep(m.ID, m.SourceNodeID, size, digest(string(retry))); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := os.ReadFile(s.migrationArchive(m.ID)); err != nil || !bytes.Equal(stored, retry) {
+		t.Fatalf("verified archive retained stale data: size=%d err=%v", len(stored), err)
+	}
+	chunk, err := s.GetMigrationChunk(m.ID, m.TargetNodeID, 0)
+	if err != nil || chunk.Size != size || !bytes.Equal(chunk.Data, retry) {
+		t.Fatalf("unexpected target archive: size=%d err=%v", chunk.Size, err)
+	}
+}
+
 func TestSamePortMigrationUsesTargetPoolAndLatestHost(t *testing.T) {
 	s, _ := fixture(t)
 	source, _ := nodeFixture(t, s, 2)

@@ -164,6 +164,58 @@ func TestBackupLifecycle(t *testing.T) {
 	}
 }
 
+func TestBackupRetryTruncatesPreviousArchiveTail(t *testing.T) {
+	s, _ := fixture(t)
+	n, _ := nodeFixture(t, s, 3)
+	spec := specFixture(n)
+	spec.BackupLimit = 1
+	if _, err := s.heartbeat(n.ID, true, true, true, true, storageCapabilities{backups: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.CreateWorkload("retry", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.SetState("stop", w.ID, "stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Report(n.ID, w.ID, Report{Revision: w.Revision, State: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.startBackup(w.ID, backupRequest{Action: "create", RequestID: "retry", Revision: w.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldArchive := bytes.Repeat([]byte("x"), 2048)
+	if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: oldArchive[:1024]}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Offset: 1024, Data: oldArchive[1024:]}); err != nil {
+		t.Fatal(err)
+	}
+
+	newArchive := oldArchive[:1024]
+	if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: newArchive}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.finishBackup(b.ID, n.ID, backupReceipt{
+		State:  "SAVING",
+		Size:   int64(len(newArchive)),
+		SHA256: digest(string(newArchive)),
+	})
+	if err != nil {
+		t.Fatalf("shorter retry should replace the prior archive: %v", err)
+	}
+	info, err := os.Stat(s.backupArchive(b.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(newArchive)) {
+		t.Fatalf("stale archive tail remains: got %d bytes, want %d", info.Size(), len(newArchive))
+	}
+}
+
 func TestBackupCompletionReplayHTTP(t *testing.T) {
 	for _, action := range []string{"create", "restore_staging", "restore"} {
 		t.Run(action, func(t *testing.T) {
@@ -342,5 +394,59 @@ func TestBackupCompletionReplayHTTP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeleteBackupHTTPReplay(t *testing.T) {
+	s, _ := fixture(t)
+	n, _ := nodeFixture(t, s, 1)
+	if _, err := s.heartbeat(n.ID, true, true, true, true, storageCapabilities{backups: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	spec := specFixture(n)
+	spec.BackupLimit = 1
+	w, err := s.CreateWorkload("delete-replay", spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.SetState("stop", w.ID, "stopped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Report(n.ID, w.ID, Report{Revision: w.Revision, State: "stopped"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.startBackup(w.ID, backupRequest{Action: "create", RequestID: "first", Revision: w.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("x"), 1024)
+	if err = s.putBackupChunk(b.ID, n.ID, MigrationChunk{Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.finishBackup(b.ID, n.ID, backupReceipt{State: "SAVING", Size: int64(len(data)), SHA256: digest(string(data))}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := HTTPConfig{AdminToken: strings.Repeat("a", 32), ServiceToken: strings.Repeat("s", 32), PublicURL: "https://panel.example"}
+	h, err := Handler(s, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		req := httptest.NewRequest(http.MethodDelete, "https://panel.example/api/v1/workloads/"+w.ID+"/backups/"+b.ID, nil)
+		req.Header.Set("Authorization", "Bearer "+cfg.ServiceToken)
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, req)
+		if response.Code != http.StatusOK {
+			t.Fatalf("backup deletion replay returned %d: %s", response.Code, response.Body.String())
+		}
+		var result map[string]bool
+		if err = json.Unmarshal(response.Body.Bytes(), &result); err != nil || !result["ok"] {
+			t.Fatalf("backup deletion replay was not confirmed: %+v %v", result, err)
+		}
+	}
+	if _, err = os.Stat(s.backupArchive(b.ID)); !os.IsNotExist(err) {
+		t.Fatalf("deleted backup archive still exists: %v", err)
 	}
 }

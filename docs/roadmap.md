@@ -17,7 +17,7 @@
 | 停机备份与恢复 | 已实现 | 主控本地归档，恢复前另存回退副本，核验后原子交换，保留原目录 |
 | 数据卷硬配额 | 已实现 | 手动启用 ext4 project quota，单节点预留，迁移和恢复重新核验 |
 | 安装脚本 / 变量 | 部分 | 仅管理员模板（固定 digest、命令、环境变量），用户不可修改 |
-| 崩溃自动重启 | 部分 | Docker `unless-stopped` 负责重启。Agent 确认新进程运行满 2 秒，退出或重启时报告退出码、OOM 标志和重启次数。尚无连续崩溃停机策略或通知 |
+| 崩溃自动重启 | 部分 | Docker `unless-stopped` 负责重启；Agent 按 5 分钟内 5 次新增重启持久停机保护同一修订，稳定运行 10 秒清短期计数。Docker 只提供累计次数，两次观察间的增长按同一批保守计数，Agent 离线期间可能在重连后触发保护。需新修订解除；无游戏健康检查或独立通知 |
 | 文件描述符与日志 | 已实现 | 新建容器的每进程 `nofile` 软硬限制均为 65536，`json-file` 非阻塞写入，缓冲 1m，轮转 10m × 3 |
 | 节点心跳 | 部分 | 上报磁盘可售额度，未上报主机实际用量 |
 | 实例实时统计 | 已实现 | Agent 随心跳上报 CPU、内存工作集和累计网络收发，主控只保留最新一批，SFE 概览轮询展示。超过 30 秒隐藏，无历史曲线 |
@@ -27,6 +27,11 @@
 
 - [Wings v1.13.6 的日志设置](https://github.com/pterodactyl/wings/blob/v1.13.6/config/config_docker.go#L116-L119)默认使用非阻塞模式。Agent 采用同一模式，保留原日志驱动和轮转容量。缓冲满时 Docker 会丢弃新日志，游戏进程可以继续输出。
 - [Wings 的崩溃处理](https://github.com/pterodactyl/wings/blob/v1.13.6/server/crash.go#L47-L90)会检查退出码、OOM 和上次崩溃时间，[默认间隔为 60 秒](https://github.com/pterodactyl/wings/blob/v1.13.6/config/config.go#L271-L283)。这里保留 Docker 在 Agent 离线时的自动重启能力。2 秒观察期用于减少刚启动就退出时的错误交付，无法判断游戏是否已开放连接。
+- 连续崩溃保护只用于停止重启风暴，不复制 Wings 的“单次崩溃自动再启动”策略：Docker 已负责自动重启，Agent 检测 Docker `RestartCount`，5 分钟内累计 5 次后先 fsync 保护记录再正常停机。Docker 只提供累计次数，两次 Agent 观察间的增长按同一批保守计数，无法还原各次重启时间，Agent 离线期间的重启可能在重连后触发保护。同修订的保护在 Agent 重启或容器替换后仍有效；运维检查后通过新修订恢复。稳定运行满 10 秒重置短期计数。上游 [Panel #4583](https://github.com/pterodactyl/panel/issues/4583) 提出按实例控制崩溃检测，说明策略具有实例边界；本实现暂不新增面板配置或通知机制。
+- 恢复与迁移的人工对账沿用持久锁和内容证据：[Panel #4505](https://github.com/pterodactyl/panel/issues/4505) 记录了失败迁移后实例进入 409 死锁的用户问题。这里不因相似症状放宽恢复状态机：必须先 fencing 节点，再核验主控归档、当前卷和保留目录的独立摘要；不能确认时保留锁与两份数据。
+- 节点引导参考 [K3s secure token](https://docs.k3s.io/cli/token#secure)、[Kubernetes TLS bootstrap](https://kubernetes.io/docs/reference/access-authn-authz/kubelet-tls-bootstrapping/) 和 [Node authorizer](https://kubernetes.io/docs/reference/access-authn-authz/node/)。SFE 先用 TLS 验证主控，再使用节点私钥签名；主控验签并消费带时间窗的一次性 nonce，按节点限定 workload 和命令，重启切换 epoch。TLS 终止点和主控仍是信任根，响应 nonce 校验不是独立响应签名，也不能防止已受信端点自身被攻陷。
+- [Wings #3799](https://github.com/pterodactyl/panel/issues/3799) 报告过期节点证书造成面板 502；升级流程仍需测试证书期限、时钟同步和轮换，不将浏览器看到有效证书视作节点到主控链路已正确。
+- [Wings 安全公告](https://github.com/pterodactyl/wings/security/advisories)包含命名管道读阻塞导致资源耗尽，以及整份配置绑定导致 root 级路径、用户和网络配置可被远程改写。对应取舍是文件层先用 `openat` 拒绝特殊文件，并且远程 API 只暴露显式 DTO/字段；升级前按公告版本范围核对上游修复。Wings 仓库的 issue 搜索结果为空，因此崩溃与恢复问题参考的是 Panel issues 和可复核的 Wings 源码/安全公告。
 - [Panel v1.15.3 电源接口](https://github.com/pterodactyl/panel/blob/v1.15.3/app/Http/Controllers/Api/Client/Servers/PowerController.php#L25-L34)下发动作、记录活动后返回空响应。SFE 收到主控的 202 后继续等待同一修订的实际状态，执行失败时保留订单。
 - [Wings 的容器配置](https://github.com/pterodactyl/wings/blob/v1.13.6/environment/docker/container.go#L292-L324)使用只读根文件系统和临时目录。现有模板可能向数据卷以外的路径写入文件，启用前需逐个验证启动、更新和存档恢复。
 
